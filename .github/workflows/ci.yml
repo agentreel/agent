@@ -69,8 +69,9 @@ jobs:
           npm audit --omit=dev --audit-level=high
 
   # Built-bundle hook self-check on Windows, including the cmd NODE_OPTIONS
-  # scrub and the missing-wrapper fail-closed case. Not a full test matrix:
-  # other suites still assume a POSIX shell.
+  # scrub, the missing-wrapper fail-closed case, and hook path quoting
+  # (quotePath and AGENTREEL_HOOK_COMMAND / --hook-command overrides).
+  # Not a full test matrix: other suites still assume a POSIX shell.
   windows-hook-selfcheck:
     name: hook self-check (Windows, Node 22)
     runs-on: windows-latest
@@ -98,4 +99,4 @@ jobs:
 
       - name: Hook self-check tests
         working-directory: apps/local-agent
-        run: pnpm exec vitest run test/node-options-selfcheck-bundle.test.ts test/hook-command-scrub.test.ts
+        run: pnpm exec vitest run test/node-options-selfcheck-bundle.test.ts test/hook-command-scrub.test.ts test/hook-command-override.test.ts

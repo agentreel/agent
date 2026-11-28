@@ -132,15 +132,29 @@ describe("normalizeHookCommandOverride", () => {
   });
 });
 
+function restoreEnv(key: string, prev: string | undefined): void {
+  if (prev === undefined) delete process.env[key];
+  else process.env[key] = prev;
+}
+
+function isolateHome(dir: string): void {
+  // paths.ts uses os.homedir(), which follows HOME on POSIX and
+  // USERPROFILE on Windows. setup-home.ts sets both; tests that move
+  // home must too, or init would write under the suite home on Windows.
+  process.env.HOME = dir;
+  process.env.USERPROFILE = dir;
+}
+
 describe("init and managed install apply the override", () => {
   const work = mkdtempSync(join(home, "hook-override-cli-"));
   const prevHook = process.env.AGENTREEL_HOOK_COMMAND;
   const prevHome = process.env.HOME;
+  const prevProfile = process.env.USERPROFILE;
 
   afterEach(() => {
-    if (prevHook === undefined) delete process.env.AGENTREEL_HOOK_COMMAND;
-    else process.env.AGENTREEL_HOOK_COMMAND = prevHook;
-    process.env.HOME = prevHome;
+    restoreEnv("AGENTREEL_HOOK_COMMAND", prevHook);
+    restoreEnv("HOME", prevHome);
+    restoreEnv("USERPROFILE", prevProfile);
     vi.restoreAllMocks();
     try {
       closeDb();
@@ -151,7 +165,7 @@ describe("init and managed install apply the override", () => {
 
   it("agentreel init quotes AGENTREEL_HOOK_COMMAND when it is a path with ;", async () => {
     const dir = mkdtempSync(join(work, "init-"));
-    process.env.HOME = dir;
+    isolateHome(dir);
     const intended = join(dir, "agentreel;true");
     writeFileSync(intended, "#!/bin/sh\nexit 0\n");
     chmodSync(intended, 0o755);
@@ -189,7 +203,7 @@ describe("init and managed install apply the override", () => {
 
   it("agentreel init refuses AGENTREEL_HOOK_COMMAND with unquoted metacharacters", async () => {
     const dir = mkdtempSync(join(work, "init-bad-"));
-    process.env.HOME = dir;
+    isolateHome(dir);
     process.env.AGENTREEL_HOOK_COMMAND = "npx -y @agentreel/agent; true";
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
