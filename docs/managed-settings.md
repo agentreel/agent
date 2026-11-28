@@ -95,7 +95,7 @@ Claude Code needs no cleanup: `allowManagedHooksOnly` already ignores user-level
 | Option | Effect |
 | --- | --- |
 | `--dry-run` | Print the diff and write nothing. Works without root. |
-| `--hook-command <path>` | Absolute path to a root-owned `agentreel` binary. Default: the binary you ran, which is refused on a real run if it or a parent directory is writable by a non-root user. An explicit path gets the same check as a warning only. The installer also warns if the file is missing. |
+| `--hook-command <path>` | Absolute path to a root-owned `agentreel` binary. The path is always single-quoted in the installed hook command, including when it contains no spaces, so characters such as `;` and `&` cannot split the command. A command prefix (for example `npx -y @agentreel/agent`) is accepted when it has no unquoted shell metacharacters (semicolon, ampersand, pipe, backtick, dollar, or a newline); those values are refused rather than written as a command that would split. Default: the binary you ran, which is refused on a real run if it or a parent directory is writable by a non-root user. An explicit path gets the same check as a warning only. The installer also warns if the file is missing. |
 | `--yes` | Allow a real run when stdin is not a terminal (scripts, MDM, CI image builds). It never overrides the environment or process-ancestry checks. |
 | `--allow-user-writable-hook` | On a real run with the default hook binary, accept a user-writable path and print a loud warning. |
 | `--root <dir>` | Write under `<dir>` instead of `/`, for example to stage files into an OS image or for MDM packaging. Works without root. |
