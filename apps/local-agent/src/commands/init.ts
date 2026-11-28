@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 import { sep } from "node:path";
 import pc from "picocolors";
 import { installClaudeCodeHooks, quotePath } from "../hooks/install.js";
+import { normalizeHookCommandOverride } from "../hooks/normalize-hook-command.js";
+import { tokenize } from "../hooks/hook-command.js";
 import { installCursorHooks } from "../cursor/hooks-install.js";
 import { readConfig, writeConfig } from "../config.js";
 import { getDb } from "../db.js";
@@ -32,7 +34,17 @@ function resolveAgentBinary(): ResolvedBinary {
 
 function chooseHookPrefix(bin: ResolvedBinary): { prefix: string; mode: "absolute" | "npx" } {
   if (process.env.AGENTREEL_HOOK_COMMAND) {
-    return { prefix: process.env.AGENTREEL_HOOK_COMMAND, mode: "absolute" };
+    // Same slot as the default binary path, or as the ephemeral
+    // `npx -y @agentreel/agent` prefix. quotePath the value when it is a
+    // path; refuse unquoted metacharacters in a multi-token prefix.
+    const prefix = normalizeHookCommandOverride(
+      process.env.AGENTREEL_HOOK_COMMAND,
+      "AGENTREEL_HOOK_COMMAND",
+    );
+    const first = tokenize(prefix)[0] ?? "";
+    const base = first.replace(/\\/g, "/").split("/").pop() ?? "";
+    const mode = /^(npx|bunx)(\.cmd|\.exe)?$/i.test(base) ? "npx" : "absolute";
+    return { prefix, mode };
   }
   if (bin.isEphemeral) {
     return { prefix: `npx -y ${PACKAGE_NAME}`, mode: "npx" };

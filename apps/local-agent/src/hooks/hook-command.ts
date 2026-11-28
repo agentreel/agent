@@ -67,7 +67,7 @@ export function hookHostForSubcommand(subcommand: string): HookHost {
 }
 
 /** End index of the first prefix token in the original string, including quotes. */
-function firstTokenEnd(input: string): number {
+export function firstTokenEnd(input: string): number {
   let i = 0;
   while (i < input.length && /\s/.test(input[i]!)) i++;
   let inSingle = false;

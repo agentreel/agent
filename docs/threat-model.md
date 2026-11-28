@@ -81,7 +81,9 @@ Limits:
 - The windows-latest CI job runs the installed command through Git Bash
   `bash.exe` (Claude) and PowerShell 7 `pwsh -File` (Cursor), including a
   prefix path with spaces and a non-ASCII hook JSON payload. A custom
-  `AGENTREEL_HOOK_COMMAND` is still untested as a host integration. No
+  `AGENTREEL_HOOK_COMMAND` (or `--hook-command`) is quoted the same way as
+  the default binary path, or refused when it is a prefix with unquoted
+  shell metacharacters. It is still untested as a host integration. No
   real Cursor-on-Windows launch was tested. Windows PowerShell 5.1 hangs
   when stdin is redirected, until the hook timeout (130s for pre-exec),
   then fails closed, so it is not used in that job.

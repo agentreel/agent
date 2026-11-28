@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import pc from "picocolors";
 import { quotePath } from "../hooks/install.js";
+import { HookCommandOverrideError, normalizeHookCommandOverride } from "../hooks/normalize-hook-command.js";
 import {
   applyManagedInstall,
   ManagedInstallError,
@@ -177,7 +178,17 @@ export function managedInstallCommand(opts: ManagedInstallCliOptions, deps: Mana
 
     const platform = parsePlatform(opts.platform);
     const hookCommandExplicit = opts.hookCommand !== undefined;
-    const hookCommand = opts.hookCommand ?? defaultHookCommand();
+    let hookCommand: string;
+    try {
+      hookCommand = hookCommandExplicit
+        ? normalizeHookCommandOverride(opts.hookCommand!, "--hook-command")
+        : defaultHookCommand();
+    } catch (err) {
+      if (err instanceof HookCommandOverrideError) {
+        throw new ManagedInstallError(err.message);
+      }
+      throw err;
+    }
     const warnings: string[] = [];
     const inspection = inspectHookCommandPath(hookCommand, {
       platform,

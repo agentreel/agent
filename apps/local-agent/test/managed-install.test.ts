@@ -25,7 +25,7 @@ import {
 import { applyManagedInstall, planManagedInstall, underRoot } from "../src/managed/install.js";
 import { managedInstallCommand, resolveInvokingUserHome } from "../src/commands/managed.js";
 import { removeCursorUserHooks } from "../src/managed/pack.js";
-import { installClaudeCodeHooks } from "../src/hooks/install.js";
+import { installClaudeCodeHooks, quotePath } from "../src/hooks/install.js";
 import { buildHookCommand } from "../src/hooks/hook-command.js";
 import { installCursorHooks, uninstallCursorHooks } from "../src/cursor/hooks-install.js";
 import { CURSOR_HOOK_EVENTS } from "../src/cursor/hook-normalize.js";
@@ -35,6 +35,8 @@ const HOOK = "/usr/local/bin/agentreel";
 // Managed tests that pin linux (templates, --platform linux) use the POSIX wrapper.
 const posix = (sub: string, ev: string): string => buildHookCommand(HOOK, sub, ev, "linux");
 const win = (sub: string, ev: string): string => buildHookCommand(HOOK, sub, ev, "win32");
+// managedInstallCommand quotes --hook-command (documented as a path) before writing.
+const posixQuoted = (sub: string, ev: string): string => buildHookCommand(quotePath(HOOK), sub, ev, "linux");
 
 const LINUX = MANAGED_PATHS.linux;
 
@@ -184,7 +186,7 @@ describe("agentreel managed install", () => {
     expect(out).toContain("dry run");
     expect(out).toContain("would create");
     expect(out).toContain('+  "allowManagedHooksOnly": true,');
-    expect(out).toContain(`+        "command": ${JSON.stringify(posix("cursor-hook", "beforeShellExecution"))},`);
+    expect(out).toContain(`+        "command": ${JSON.stringify(posixQuoted("cursor-hook", "beforeShellExecution"))},`);
   });
 
   it("creates both files, then a re-run changes nothing and makes no backup", () => {
@@ -203,7 +205,7 @@ describe("agentreel managed install", () => {
     expect(filesUnder(root)).toEqual(before);
     expect(before.map((f) => statSync(f).mtimeMs)).toEqual(mtimes);
     expect(lines.join("\n")).toContain("(unchanged)");
-    expect(planManagedInstall({ root, hookCommand: HOOK, platform: "linux" }).map((p) => p.action)).toEqual([
+    expect(planManagedInstall({ root, hookCommand: quotePath(HOOK), platform: "linux" }).map((p) => p.action)).toEqual([
       "unchanged",
       "unchanged",
     ]);
