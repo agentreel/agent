@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   applyNpxNodeOptionsFlag,
   buildHookCommand,
@@ -48,6 +48,12 @@ describe("quotePath", () => {
     expect(quotePath("/tmp/O'Brien/cli.js")).toBe("'/tmp/O'\\''Brien/cli.js'");
     expect(quotePath("/tmp/a\nb")).toBe("'/tmp/a\nb'");
     expect(quotePath("/tmp/with space;x")).toBe("'/tmp/with space;x'");
+    // Exact string handed to bash -c for a no-space Windows path (the
+    // windows-latest first-token case). quotePath does apply single quotes;
+    // backslashes stay literal inside them.
+    expect(quotePath("C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\install\\agentreel;true.sh")).toBe(
+      "'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\install\\agentreel;true.sh'",
+    );
   });
 });
 
@@ -397,12 +403,56 @@ function findPwsh(): string {
   throw new Error("PowerShell 7 (pwsh) not found; required to prove path quoting");
 }
 
+/**
+ * Wrap one argument for a Windows command line (CommandLineToArgvW / libuv).
+ * Used with windowsVerbatimArguments so we can force a double-quoted -c
+ * argument even when the hook string has no whitespace.
+ */
+function windowsCommandLineArg(s: string): string {
+  const escaped = s.replace(/(\\*)"/g, "$1$1\\\"").replace(/(\\+)$/, "$1$1");
+  return `"${escaped}"`;
+}
+
 function runBash(command: string, env: NodeJS.ProcessEnv) {
   const bash = posixBash();
   const next = { ...env };
   if (process.platform === "win32") {
     const gitRoot = dirname(dirname(bash));
     next.PATH = [join(gitRoot, "usr", "bin"), join(gitRoot, "bin"), next.PATH ?? ""].join(";");
+    // Root cause of the windows-latest first-token failures on PR #59
+    // (job 141057217548). This is a test-harness / Git Bash argv issue,
+    // not a missing quotePath in the product:
+    //
+    // quotePath already returns a POSIX single-quoted path, e.g.
+    // 'C:\Users\RUNNER~1\AppData\Local\Temp\install\agentreel;true.sh'.
+    // runBash used spawnSync(bash, ["-c", command]) with no shell:true.
+    // libuv's quote_cmd_arg only double-quotes spawn arguments that
+    // contain a space, a tab, or ". A no-space first-token command is
+    // therefore written as:
+    //   bash.exe -c 'C:\Users\...\agentreel;true.sh'
+    // Git Bash parses that Windows command line with POSIX quote rules,
+    // so the single quotes are argv syntax, not characters of the -c
+    // script. bash then receives:
+    //   C:UsersRUNNER~1...installagentreel;true.sh
+    // (\U -> U, backslashes eaten) and splits on ; and &.
+    //
+    // On the same job, first-token "with space;x" and the product hook
+    // command (env -u ... hook Event) passed, because those strings
+    // contain spaces and libuv did wrap the -c argument in double quotes,
+    // so bash received the quotePath string intact. Official Claude Code
+    // docs: shell-form hooks are passed to a shell as sh -c on macOS and
+    // Linux, and as Git Bash (bash -c <command>) on Windows. Installed
+    // AgentReel commands always include spaces, so they already take
+    // that working path. Force the same double-quoted Windows argv here
+    // so first-token commands also reach bash as the exact command
+    // string, including the single quotes.
+    return spawnSync(bash, ["-c", windowsCommandLineArg(command)], {
+      env: next,
+      encoding: "utf8",
+      timeout: 15_000,
+      windowsVerbatimArguments: true,
+      argv0: windowsCommandLineArg(bash),
+    });
   }
   return spawnSync(bash, ["-c", command], { env: next, encoding: "utf8", timeout: 15_000 });
 }
@@ -450,6 +500,17 @@ const QUOTE_CASES: Array<{ label: string; file: string; decoys: string[] }> = [
 ];
 
 describe("quotePath real-shell: decoy must not run, intended file must", () => {
+  beforeAll(() => {
+    // Cold-start of pwsh exceeded vitest's default 5s timeout on the
+    // Node 20 Linux job (PR #59, job 141057217280: "pwsh: agentreel;true"
+    // timed out in 5000ms; the later pwsh cases on that job passed).
+    spawnSync(
+      findPwsh(),
+      ["-NoProfile", "-NonInteractive", "-NoLogo", "-Command", "exit 0"],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+  });
+
   for (const c of QUOTE_CASES) {
     const skip = !canCreateFileName(c.file);
     const suffix = skip ? " (skipped on Windows: the OS rejects this file name)" : "";
@@ -498,7 +559,7 @@ describe("quotePath real-shell: decoy must not run, intended file must", () => {
       }
     });
 
-    it(`pwsh: ${c.label}${suffix}`, (ctx) => {
+    it(`pwsh: ${c.label}${suffix}`, { timeout: 30_000 }, (ctx) => {
       if (skip) {
         ctx.skip();
         return;
