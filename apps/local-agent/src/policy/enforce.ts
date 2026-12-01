@@ -11,6 +11,7 @@ import { RULES } from "../guard/rules.js";
 import { ensureAgentreelDir, logPath } from "../paths.js";
 import { scrubAny, scrubString } from "../redact/scrubber.js";
 import { readSqlFileReferences } from "./sql-file-refs.js";
+import { takeUnwarnedLegacyEntries } from "./command-allow.js";
 import { isPolicyCacheStale, loadEffectivePolicy } from "./cache.js";
 import { matchSelfProtect } from "./self-protect.js";
 import {
@@ -119,6 +120,30 @@ export interface PreExecDeps {
   minPollDelayMs?: number;
   retryDelayMs?: number;
   postRetries?: number;
+}
+
+const LEGACY_ENTRY_LOG_MAX = 5;
+const LEGACY_ENTRY_LOG_CHARS = 80;
+
+/**
+ * One-release migration warning for policy.allow.commands entries that only
+ * matched under the old substring rule. TODO(#61): remove after one release.
+ */
+export function formatLegacyAllowCommandWarning(
+  toolName: string,
+  entries: string[],
+  action: string,
+): string {
+  const shown = entries.slice(0, LEGACY_ENTRY_LOG_MAX).map((e) =>
+    JSON.stringify(e.length > LEGACY_ENTRY_LOG_CHARS ? `${e.slice(0, LEGACY_ENTRY_LOG_CHARS)}...` : e),
+  );
+  const more = entries.length > LEGACY_ENTRY_LOG_MAX ? ` (+${entries.length - LEGACY_ENTRY_LOG_MAX} more)` : "";
+  return (
+    `allow.commands entr${entries.length === 1 ? "y" : "ies"} ${shown.join(", ")}${more} ` +
+    `would have exempted this ${toolName} command under the old substring rule but no longer do: ` +
+    `entries now match whole words from the start of each command segment, and every segment must be allowed. ` +
+    `Update the entry (org policy Settings, or allowlists.commands in a local Guard config); policy rules ran instead. action=${action}`
+  );
 }
 
 function defaultLog(message: string): void {
@@ -502,6 +527,14 @@ export async function enforcePreExec(
       log(
         `input longer than ${REGEX_INPUT_CAP} chars for ${req.toolName}; regex rule(s) ${(evalResult.input_too_long_rule_ids ?? []).join(", ")} failed closed; action=${evalResult.action}`,
       );
+    }
+
+    // TODO(#61): remove after one release. Logs the admin-authored entries
+    // only, never the command text.
+    // Each entry is logged once per process, not on every evaluation.
+    if (evalResult.legacy_allow_command_entries?.length) {
+      const fresh = takeUnwarnedLegacyEntries("policy", evalResult.legacy_allow_command_entries);
+      if (fresh.length > 0) log(formatLegacyAllowCommandWarning(req.toolName, fresh, evalResult.action));
     }
 
     if (evalResult.invalid_rule) {

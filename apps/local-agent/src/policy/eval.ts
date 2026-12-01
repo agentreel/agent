@@ -1,4 +1,14 @@
 import { matchRuleNormalized } from "../guard/matcher.js";
+import {
+  isCommandAllowedByList,
+  legacyOnlyCommandAllowEntries,
+} from "./command-allow.js";
+import {
+  hasGlobChars,
+  isPathAllowedByList,
+  matchCommandGlob,
+  matchGlob,
+} from "./glob.js";
 import { RULES } from "../guard/rules.js";
 import type { MatchContext, Rule, Severity } from "../guard/types.js";
 import {
@@ -26,6 +36,7 @@ export const EVAL_TIMEOUT_REASON = "eval_timeout";
 export const INVALID_RULE_REASON = "invalid_rule";
 export const INPUT_TOO_LONG_REASON = "input_too_long";
 export { REGEX_INPUT_CAP };
+export { matchGlob };
 
 export interface PolicyEvalInput {
   tool: PolicyTool;
@@ -71,6 +82,12 @@ export interface PolicyEvalResult {
   unevaluated_enforcing?: boolean;
   input_too_long?: boolean;
   input_too_long_rule_ids?: string[];
+  /**
+   * Command allowlist entries that would have exempted this command under
+   * the previous substring rule but do not under token-prefix matching.
+   * TODO(#61): remove after one release.
+   */
+  legacy_allow_command_entries?: string[];
 }
 
 export interface PolicyEvalOptions {
@@ -85,121 +102,6 @@ const ACTION_RANK: Record<PolicyDecisionAction, number> = {
   block: 3,
 };
 
-interface GlobToken {
-  kind: "char" | "any_char" | "star" | "globstar" | "globstar_slash";
-  char?: string;
-}
-
-function tokenizeGlob(pattern: string, pathAware: boolean): GlobToken[] {
-  const tokens: GlobToken[] = [];
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i]!;
-    if (ch === "*") {
-      let stars = 0;
-      while (i < pattern.length && pattern[i] === "*") {
-        stars++;
-        i++;
-      }
-      if (pathAware && stars >= 2) {
-        if (pattern[i] === "/") {
-          tokens.push({ kind: "globstar_slash" });
-          i++;
-        } else {
-          tokens.push({ kind: "globstar" });
-        }
-      } else if (pathAware) {
-        tokens.push({ kind: "star" });
-      } else {
-        tokens.push({ kind: "globstar" });
-      }
-    } else if (ch === "?") {
-      tokens.push({ kind: "any_char" });
-      i++;
-    } else {
-      tokens.push({ kind: "char", char: ch });
-      i++;
-    }
-  }
-  return tokens;
-}
-
-/**
- * Linear-time glob matcher (no regex backtracking).
- * When pathAware is true: "*" matches non-"/" chars, "**" matches any chars,
- * "**\/" matches zero or more path segments, and "?" matches one non-"/" char.
- * When pathAware is false: "*" and "**" match any chars and "?" matches one char.
- */
-export function matchGlob(
-  text: string,
-  pattern: string,
-  caseSensitive: boolean = true,
-  pathAware: boolean = true,
-): boolean {
-  const s = caseSensitive ? text : text.toLowerCase();
-  const p = caseSensitive ? pattern : pattern.toLowerCase();
-  const tokens = tokenizeGlob(p, pathAware);
-
-  const m = tokens.length;
-  const n = s.length;
-
-  let prev = new Uint8Array(n + 1);
-  prev[0] = 1;
-
-  for (let ti = 0; ti < m; ti++) {
-    const tok = tokens[ti]!;
-    const curr = new Uint8Array(n + 1);
-
-    if (tok.kind === "globstar") {
-      let matched = false;
-      for (let j = 0; j <= n; j++) {
-        if (prev[j]) matched = true;
-        if (matched) curr[j] = 1;
-      }
-    } else if (tok.kind === "globstar_slash") {
-      let seenPrefix = false;
-      for (let j = 0; j <= n; j++) {
-        if (prev[j]) {
-          curr[j] = 1;
-          seenPrefix = true;
-        }
-        if (seenPrefix && j > 0 && s[j - 1] === "/") {
-          curr[j] = 1;
-        }
-      }
-    } else if (tok.kind === "star") {
-      let matched = false;
-      for (let j = 0; j <= n; j++) {
-        if (j > 0 && s[j - 1] === "/") {
-          matched = false;
-        }
-        if (prev[j]) matched = true;
-        if (matched) curr[j] = 1;
-      }
-    } else if (tok.kind === "any_char") {
-      for (let j = 1; j <= n; j++) {
-        if (prev[j - 1] && (!pathAware || s[j - 1] !== "/")) {
-          curr[j] = 1;
-        }
-      }
-    } else {
-      for (let j = 1; j <= n; j++) {
-        if (prev[j - 1] && s[j - 1] === tok.char) {
-          curr[j] = 1;
-        }
-      }
-    }
-
-    prev = curr;
-  }
-
-  return prev[n] === 1;
-}
-
-function hasGlobChars(s: string): boolean {
-  return s.includes("*") || s.includes("?");
-}
-
 function isRepoAllowed(repo: string | undefined, allowedRepos: string[]): boolean {
   if (!repo || allowedRepos.length === 0) return false;
   for (const allowed of allowedRepos) {
@@ -213,44 +115,22 @@ function isRepoAllowed(repo: string | undefined, allowedRepos: string[]): boolea
   return false;
 }
 
+/**
+ * Plain entries match by shell words from the start of each segment, globs
+ * match each segment, and every segment must be allowed. See
+ * ./command-allow.ts for the tokenization and fail-closed rules.
+ */
 function isCommandAllowed(
   command: string | undefined,
   allowedCommands: string[],
 ): boolean {
-  if (!command || allowedCommands.length === 0) return false;
-  for (const allowed of allowedCommands) {
-    if (!allowed) continue;
-    if (hasGlobChars(allowed)) {
-      if (matchGlob(command, allowed, true, false)) return true;
-    } else if (command.includes(allowed)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function isPathAllowed(
-  filePath: string | undefined,
-  allowedPaths: string[],
-): boolean {
-  if (!filePath || allowedPaths.length === 0) return false;
-  for (const allowed of allowedPaths) {
-    if (!allowed) continue;
-    if (hasGlobChars(allowed)) {
-      if (matchGlob(filePath, allowed, true, true)) return true;
-    } else if (allowed.endsWith("/")) {
-      if (filePath.startsWith(allowed)) return true;
-    } else if (filePath === allowed || filePath.startsWith(`${allowed}/`)) {
-      return true;
-    }
-  }
-  return false;
+  return isCommandAllowedByList(command, allowedCommands, matchCommandGlob);
 }
 
 function isExemptByAllowLists(input: PolicyEvalInput, policy: Policy): boolean {
   if (isRepoAllowed(input.repo, policy.allow.repos)) return true;
   if (isCommandAllowed(input.command, policy.allow.commands)) return true;
-  if (isPathAllowed(input.file_path, policy.allow.paths)) return true;
+  if (isPathAllowedByList(input.file_path, policy.allow.paths)) return true;
   return false;
 }
 
@@ -653,6 +533,24 @@ export function evaluatePolicy(
       downgraded: false,
     };
   }
+
+  const result = evaluateRules(input, policy, builtinRules, clock);
+  // TODO(#61): remove after one release (see legacyOnlyCommandAllowEntries).
+  const legacy = legacyOnlyCommandAllowEntries(
+    input.command,
+    policy.allow.commands,
+    matchCommandGlob,
+  );
+  if (legacy.length > 0) result.legacy_allow_command_entries = legacy;
+  return result;
+}
+
+function evaluateRules(
+  input: PolicyEvalInput,
+  policy: Policy,
+  builtinRules: Rule[],
+  clock: EvalClock,
+): PolicyEvalResult {
 
   const enabledBuiltins: Array<{
     rule: Rule;

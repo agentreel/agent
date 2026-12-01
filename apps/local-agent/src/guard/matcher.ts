@@ -3,6 +3,11 @@ import type { GuardConfig } from "./types.js";
 import { scrubString, scrubAny } from "../redact/scrubber.js";
 import { runWithTimeout } from "../policy/regex.js";
 import { commandVariants } from "./shell-normalize.js";
+import {
+  isCommandAllowedByList,
+  legacyOnlyCommandAllowEntries,
+} from "../policy/command-allow.js";
+import { isPathAllowedByList, matchCommandGlob } from "../policy/glob.js";
 
 export function matchRule(rule: Rule, context: MatchContext): Finding | null {
   if (!rule.enabled) return null;
@@ -120,6 +125,7 @@ export function matchAllRules(
   config?: GuardConfig
 ): Finding[] {
   const findings: Finding[] = [];
+  const allowlisted = lazyAllowlisted(context, config);
 
   for (const rule of rules) {
     const ruleConfig = config?.rules?.[rule.id];
@@ -131,7 +137,7 @@ export function matchAllRules(
         finding.severity = ruleConfig.severity;
       }
 
-      if (isAllowlisted(finding, context, config)) {
+      if (allowlisted()) {
         continue;
       }
 
@@ -175,6 +181,7 @@ export function createRulePass(
   deadlineMs: number
 ): RulePass {
   const findings: Finding[] = [];
+  const allowlisted = lazyAllowlisted(context, config);
   let next = 0;
   let done = false;
 
@@ -188,7 +195,7 @@ export function createRulePass(
         const finding = matchRule(rule, context);
         if (!finding) continue;
         if (ruleConfig?.severity) finding.severity = ruleConfig.severity;
-        if (isAllowlisted(finding, context, config)) continue;
+        if (allowlisted()) continue;
         findings.push(finding);
       }
       done = true;
@@ -204,7 +211,7 @@ export function createRulePass(
         if (ruleConfig?.enabled === false || !rule.enabled) continue;
         const finding = timeoutFinding(rule, context, deadlineMs);
         if (ruleConfig?.severity) finding.severity = ruleConfig.severity;
-        if (isAllowlisted(finding, context, config)) continue;
+        if (allowlisted()) continue;
         findings.push(finding);
         timedOutRuleIds.push(rule.id);
       }
@@ -244,6 +251,10 @@ export function budgetFindings(
   const findings: Finding[] = [];
   const ruleIds: string[] = [];
   if (unscanned.length === 0) return { findings, ruleIds };
+  // Allowlisting depends only on the event, so check each event once rather
+  // than once per rule. A rule is skipped when every unscanned event is
+  // allowlisted.
+  const allUnscannedAllowlisted = unscanned.every((ctx) => isContextAllowlisted(ctx, config));
   for (const rule of rules) {
     const ruleConfig = config?.rules?.[rule.id];
     if (ruleConfig?.enabled === false || !rule.enabled) continue;
@@ -257,7 +268,7 @@ export function budgetFindings(
       context: { location: unscanned[0]?.cwd },
     };
     if (ruleConfig?.severity) finding.severity = ruleConfig.severity;
-    if (unscanned.every((ctx) => isAllowlisted(finding, ctx, config))) continue;
+    if (allUnscannedAllowlisted) continue;
     findings.push(finding);
     ruleIds.push(rule.id);
   }
@@ -284,26 +295,58 @@ function timeoutFinding(
   };
 }
 
-function isAllowlisted(
-  finding: Finding,
+/** isContextAllowlisted, computed at most once per event (it never depends on the finding). */
+function lazyAllowlisted(
   context: MatchContext,
-  config?: GuardConfig
+  config: GuardConfig | undefined
+): () => boolean {
+  let cached: boolean | undefined;
+  return () => {
+    if (cached === undefined) cached = isContextAllowlisted(context, config);
+    return cached;
+  };
+}
+
+const PATH_SEPARATORS: readonly string[] =
+  process.platform === "win32" ? ["/", "\\"] : ["/"];
+
+/**
+ * The user's local Guard allowlists, with the same semantics as the org
+ * policy allow lists (src/policy/command-allow.ts, src/policy/glob.ts):
+ * commands match shell words from the start of every segment and anything
+ * unparseable is not allowlisted; paths match cwd exactly, under it at a
+ * separator boundary, as a trailing-separator prefix, or as a glob.
+ * separators defaults to `/`, plus `\` on Windows where cwd uses it.
+ */
+export function isContextAllowlisted(
+  context: MatchContext,
+  config: GuardConfig | undefined,
+  separators: readonly string[] = PATH_SEPARATORS
 ): boolean {
   if (!config?.allowlists) return false;
-
-  if (config.allowlists.commands && context.command) {
-    for (const allowed of config.allowlists.commands) {
-      if (context.command.includes(allowed)) return true;
-    }
+  const { commands, paths } = config.allowlists;
+  if (commands && isCommandAllowedByList(context.command, commands, matchCommandGlob)) {
+    return true;
   }
-
-  if (config.allowlists.paths && context.cwd) {
-    for (const allowed of config.allowlists.paths) {
-      if (context.cwd.startsWith(allowed)) return true;
-    }
-  }
-
+  if (isPathAllowedByList(context.cwd, paths, separators)) return true;
   return false;
+}
+
+/**
+ * Local Guard allowlists.commands entries that would have allowlisted this
+ * context under the old substring rule but do not now (and the cwd is not
+ * path-allowlisted either). TODO(#61): remove after one release.
+ */
+export function legacyGuardCommandEntries(
+  context: MatchContext,
+  config: GuardConfig | undefined
+): string[] {
+  const commands = config?.allowlists?.commands;
+  if (!commands || commands.length === 0 || !context.command) return [];
+  const legacy = legacyOnlyCommandAllowEntries(context.command, commands, matchCommandGlob, false);
+  if (legacy.length === 0) return [];
+  if (isContextAllowlisted(context, config)) return [];
+  return legacy;
 }
 
 export function calculateRiskScore(findings: Finding[]): number {
