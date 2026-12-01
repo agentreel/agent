@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import type { AgentEvent, Session } from "@agentreel/shared-types";
-import type { Finding, SessionSummary, MatchContext, Rule } from "./types.js";
+import type { Finding, GuardConfig, SessionSummary, MatchContext, Rule } from "./types.js";
 import { RULES } from "./rules.js";
 import {
   calculateRiskScore,
@@ -9,7 +9,9 @@ import {
   SCAN_TIMEOUT_REASON,
   SCAN_BUDGET_REASON,
   budgetFindings,
+  legacyGuardCommandEntries,
 } from "./matcher.js";
+import { takeUnwarnedLegacyEntries } from "../policy/command-allow.js";
 import { readGuardConfig } from "./config.js";
 import { runWithTimeout } from "../policy/regex.js";
 import { logPath, ensureAgentreelDir } from "../paths.js";
@@ -120,6 +122,29 @@ export function logScan(message: string): void {
   }
 }
 
+/**
+ * One-release migration warning for local Guard allowlists.commands entries
+ * that only matched under the old substring rule. Logs the entries, never the
+ * command, and each entry once per process. TODO(#61): remove after one
+ * release.
+ */
+export function warnLegacyGuardAllowlist(
+  context: MatchContext,
+  config: GuardConfig,
+  log: (message: string) => void,
+): void {
+  const fresh = takeUnwarnedLegacyEntries("guard", legacyGuardCommandEntries(context, config));
+  if (fresh.length === 0) return;
+  const shown = fresh.slice(0, 5).map((e) => JSON.stringify(e.length > 80 ? `${e.slice(0, 80)}...` : e));
+  const more = fresh.length > 5 ? ` (+${fresh.length - 5} more)` : "";
+  log(
+    `Guard allowlists.commands entr${fresh.length === 1 ? "y" : "ies"} ${shown.join(", ")}${more} ` +
+      `would have allowlisted a command under the old substring rule but no longer do: entries now match ` +
+      `whole words from the start of each command segment, and every segment must be allowed. ` +
+      `Update the entry in your Guard config; findings are reported instead.`,
+  );
+}
+
 export function scanEvent(event: AgentEvent, opts: ScanOptions = {}): Finding[] {
   if (event.type === "policy_decision") return [];
   const config = readGuardConfig();
@@ -131,6 +156,7 @@ export function scanEvent(event: AgentEvent, opts: ScanOptions = {}): Finding[] 
     type: event.type,
   };
 
+  warnLegacyGuardAllowlist(context, config, opts.log ?? logScan);
   const deadlineMs = opts.deadlineMs ?? scanDeadlineMs(context);
   const result = matchAllRulesWithDeadline(opts.rules ?? RULES, context, config, deadlineMs);
   if (result.timedOut) {
@@ -196,7 +222,9 @@ export function scanSession(
       opts.deadlineMs ?? scanDeadlineMs(context),
       remainingMs,
     );
-    const pass = createRulePass(opts.rules ?? RULES, context, readGuardConfig(), deadlineMs);
+    const config = readGuardConfig();
+    warnLegacyGuardAllowlist(context, config, opts.log ?? logScan);
+    const pass = createRulePass(opts.rules ?? RULES, context, config, deadlineMs);
     let blastPhase = false;
     const run = runWithTimeout(() => {
       pass.run();

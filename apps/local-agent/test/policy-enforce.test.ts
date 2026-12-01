@@ -13,6 +13,7 @@ const db = await import("../src/db.js");
 const cache = await import("../src/policy/cache.js");
 const enforce = await import("../src/policy/enforce.js");
 const types = await import("../src/policy/types.js");
+const commandAllow = await import("../src/policy/command-allow.js");
 const claudeHandler = await import("../src/hooks/handler.js");
 const claudeInstall = await import("../src/hooks/install.js");
 const cursorRunner = await import("../src/cursor/hook-runner.js");
@@ -3710,6 +3711,8 @@ describe("C1 additive enforcement: no-org, approval_defaults, POST 201/200/409, 
 
 // TODO(#61): remove after one release, with the warning in enforce.ts.
 describe("legacy allow.commands substring warning", () => {
+  beforeEach(() => commandAllow.resetLegacyAllowWarnings());
+
   async function runWith(commands: string[], command: string): Promise<string[]> {
     const policy = makeEnforcePolicy({ allow: { commands, paths: [], repos: [] } });
     cache.writeCachedPolicyAtomic({ policy, etag: policy.etag, fetched_at: Date.now() }, cachePath);
@@ -3735,5 +3738,14 @@ describe("legacy allow.commands substring warning", () => {
 
   it("does not log when no entry matched under either rule", async () => {
     expect(await runWith(["npm"], "rm -rf ~")).toEqual([]);
+  });
+
+  it("logs each entry once per process, and a different entry again", async () => {
+    expect(await runWith(["git", "make"], "rm -rf ~/.git")).toHaveLength(1);
+    expect(await runWith(["git", "make"], "cat ~/.gitconfig && rm -rf ~")).toEqual([]);
+    const next = await runWith(["git", "make"], "cmake . && rm -rf ~");
+    expect(next).toHaveLength(1);
+    expect(next[0]).toContain('"make"');
+    expect(next[0]).not.toContain('"git"');
   });
 });

@@ -300,7 +300,8 @@ export function isCommandAllowedByList(
 /**
  * Entries that would have exempted the command under the previous rule
  * (substring match for plain entries, whole-command glob) but do not exempt
- * it now. Empty when the command is exempt under the current rule.
+ * it now. legacyGlobs=false models the old local Guard rule, which had no
+ * globs and matched every entry as a substring. Empty when the command is exempt under the current rule.
  *
  * TODO(#61): remove after one release, together with the warning in
  * enforce.ts, once admins have had a release to fix their entries.
@@ -309,15 +310,45 @@ export function legacyOnlyCommandAllowEntries(
   command: string | undefined,
   allowedCommands: string[],
   matchGlob: CommandMatchGlob,
+  legacyGlobs: boolean = true,
 ): string[] {
   if (!command || allowedCommands.length === 0) return [];
   const legacy: string[] = [];
   for (const entry of allowedCommands) {
     if (!entry) continue;
-    const old = hasGlobChars(entry) ? matchGlob(command, entry) : command.includes(entry);
+    const old =
+      legacyGlobs && hasGlobChars(entry) ? matchGlob(command, entry) : command.includes(entry);
     if (old) legacy.push(entry);
   }
   if (legacy.length === 0) return [];
   if (isCommandAllowedByList(command, allowedCommands, matchGlob)) return [];
   return legacy;
+}
+
+// TODO(#61): remove after one release, with legacyOnlyCommandAllowEntries.
+const warnedLegacyEntries = new Set<string>();
+
+/**
+ * Returns the entries not yet warned about for this source in this process
+ * and marks them warned, so each legacy entry is logged once per process
+ * rather than on every evaluation. source keeps the org policy and the local
+ * Guard config apart when both contain the same entry.
+ */
+export function takeUnwarnedLegacyEntries(
+  source: "policy" | "guard",
+  entries: string[],
+): string[] {
+  const fresh: string[] = [];
+  for (const entry of entries) {
+    const key = `${source}\u0000${entry}`;
+    if (warnedLegacyEntries.has(key)) continue;
+    warnedLegacyEntries.add(key);
+    fresh.push(entry);
+  }
+  return fresh;
+}
+
+/** Test hook: forget which legacy entries were already warned about. */
+export function resetLegacyAllowWarnings(): void {
+  warnedLegacyEntries.clear();
 }
