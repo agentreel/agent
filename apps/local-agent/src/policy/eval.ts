@@ -1,4 +1,8 @@
 import { matchRuleNormalized } from "../guard/matcher.js";
+import {
+  isCommandAllowedByList,
+  legacyOnlyCommandAllowEntries,
+} from "./command-allow.js";
 import { RULES } from "../guard/rules.js";
 import type { MatchContext, Rule, Severity } from "../guard/types.js";
 import {
@@ -71,6 +75,12 @@ export interface PolicyEvalResult {
   unevaluated_enforcing?: boolean;
   input_too_long?: boolean;
   input_too_long_rule_ids?: string[];
+  /**
+   * Command allowlist entries that would have exempted this command under
+   * the previous substring rule but do not under token-prefix matching.
+   * TODO(#61): remove after one release.
+   */
+  legacy_allow_command_entries?: string[];
 }
 
 export interface PolicyEvalOptions {
@@ -213,20 +223,19 @@ function isRepoAllowed(repo: string | undefined, allowedRepos: string[]): boolea
   return false;
 }
 
+const matchCommandGlob = (text: string, pattern: string): boolean =>
+  matchGlob(text, pattern, true, false);
+
+/**
+ * Plain entries match by shell words from the start of each segment, globs
+ * match each segment, and every segment must be allowed. See
+ * ./command-allow.ts for the tokenization and fail-closed rules.
+ */
 function isCommandAllowed(
   command: string | undefined,
   allowedCommands: string[],
 ): boolean {
-  if (!command || allowedCommands.length === 0) return false;
-  for (const allowed of allowedCommands) {
-    if (!allowed) continue;
-    if (hasGlobChars(allowed)) {
-      if (matchGlob(command, allowed, true, false)) return true;
-    } else if (command.includes(allowed)) {
-      return true;
-    }
-  }
-  return false;
+  return isCommandAllowedByList(command, allowedCommands, matchCommandGlob);
 }
 
 function isPathAllowed(
@@ -653,6 +662,24 @@ export function evaluatePolicy(
       downgraded: false,
     };
   }
+
+  const result = evaluateRules(input, policy, builtinRules, clock);
+  // TODO(#61): remove after one release (see legacyOnlyCommandAllowEntries).
+  const legacy = legacyOnlyCommandAllowEntries(
+    input.command,
+    policy.allow.commands,
+    matchCommandGlob,
+  );
+  if (legacy.length > 0) result.legacy_allow_command_entries = legacy;
+  return result;
+}
+
+function evaluateRules(
+  input: PolicyEvalInput,
+  policy: Policy,
+  builtinRules: Rule[],
+  clock: EvalClock,
+): PolicyEvalResult {
 
   const enabledBuiltins: Array<{
     rule: Rule;
