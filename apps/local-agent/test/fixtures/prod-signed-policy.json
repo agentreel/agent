@@ -1,0 +1,30 @@
+{
+  "_note": "Real production policy body from GET https://api.agentreel.dev/api/v1/policy (200, x-agentreel-policy-key-id ed25519-1091560a744b8a9e) on 2026-12-02. No API keys, emails, or command text. org_id and workspace_id are org identifiers covered by the signature and are required to verify the body. builtin and custom are empty. Do not use this file as a signing key.",
+  "signed_policy": {
+    "version": 1,
+    "etag": "p1-bd3f6404a0b671e0b67c1ccf",
+    "workspace_id": "a3a27b93-1dbc-42d9-89a3-a37212f5c249",
+    "org_id": "a3a27b93-1dbc-42d9-89a3-a37212f5c249",
+    "updated_at": "1970-01-01T00:00:00.000Z",
+    "fetched_at": "2026-12-02T14:50:13.801Z",
+    "mode": "observe",
+    "offline": "last_known",
+    "builtin": {},
+    "custom": [],
+    "allow": {
+      "commands": [],
+      "paths": [],
+      "repos": []
+    },
+    "approval_defaults": {
+      "expires_s": 120,
+      "offline_fallback": "deny"
+    },
+    "signature": {
+      "alg": "Ed25519",
+      "key_id": "ed25519-1091560a744b8a9e",
+      "signed_at": "2026-12-02T14:50:13.801Z",
+      "value": "_VvPjGsSnFkptK31C9D2QtUTrdKqq8mINr_dWGWOcJgz7jcBTdaE_PiRZT3pm15UH4kuRxhJuaF-iGbkoI0tDw"
+    }
+  }
+}

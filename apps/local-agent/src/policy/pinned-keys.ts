@@ -15,10 +15,8 @@ import { usablePolicyKeys, type PolicyPublicKeys } from "./signature.js";
  * fails test/policy-pinned-keys.test.ts.
  */
 export const POLICY_PUBLIC_KEYS: Readonly<Record<string, string>> = {
-  // PLACEHOLDER: replace this string with the real 43 character jwk.x for
-  // ed25519-1091560a744b8a9e before release. Until then every production
-  // signature is rejected and the pinned-key self-check test fails on purpose.
-  "ed25519-1091560a744b8a9e": "PLACEHOLDER-paste-real-jwk.x-for-ed25519-1091560a744b8a9e",
+  // Production AgentReel signing key (raw 32-byte Ed25519 public key, jwk.x).
+  "ed25519-1091560a744b8a9e": "p9YDgiP5XFmVGoNtZDc4Ea70zAmt_fIDptdAlaF-cXo",
 };
 
 /** The production host. Extra keys from config.json are never trusted for it. */

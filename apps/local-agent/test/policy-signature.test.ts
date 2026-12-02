@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import { setPolicyKeysForTesting, trustedPolicyKeys } from "../src/policy/pinned-keys.js";
+import { POLICY_PUBLIC_KEYS, setPolicyKeysForTesting, trustedPolicyKeys } from "../src/policy/pinned-keys.js";
 import {
   canonicalPolicyJson,
   normalizeEtagToken,
@@ -118,9 +118,11 @@ describe("trusted key set", () => {
     ...(extra ? { policyPublicKeys: extra } : {}),
   });
 
-  it("drops pin entries that fail the self-check (the PLACEHOLDER is never trusted)", () => {
+  it("drops pin entries that fail the self-check, and trusts the shipped production key on the production host", () => {
     expect(usablePolicyKeys({ [TEST_KEY_A.keyId]: TEST_KEY_B.publicKeyB64url })).toEqual({});
-    expect(trustedPolicyKeys(cfg("https://api.agentreel.dev"))).not.toHaveProperty("ed25519-1091560a744b8a9e");
+    const prod = trustedPolicyKeys(cfg("https://api.agentreel.dev"));
+    expect(prod).toHaveProperty("ed25519-1091560a744b8a9e");
+    expect(prod["ed25519-1091560a744b8a9e"]).toBe(POLICY_PUBLIC_KEYS["ed25519-1091560a744b8a9e"]);
   });
 
   it("honors config.json policyPublicKeys only for a self-hosted apiBaseUrl", () => {

@@ -14,12 +14,10 @@ const webFixture = JSON.parse(
 const PRODUCTION_KEY_ID = "ed25519-1091560a744b8a9e";
 
 describe("pinned policy signing keys", () => {
-  // This is the one test that fails until the real production jwk.x is pasted
-  // into src/policy/pinned-keys.ts (POLICY_PUBLIC_KEYS["ed25519-1091560a744b8a9e"]).
-  it("PINNED KEY SELF-CHECK: ed25519-1091560a744b8a9e must hold the real 32-byte jwk.x whose sha256[:16] is 1091560a744b8a9e (fails while the PLACEHOLDER is in place)", () => {
+  it("PINNED KEY SELF-CHECK: ed25519-1091560a744b8a9e holds the real 32-byte jwk.x whose sha256[:16] is 1091560a744b8a9e", () => {
     const value = POLICY_PUBLIC_KEYS[PRODUCTION_KEY_ID];
     expect(value, "no entry for the production key id").toBeTypeOf("string");
-    expect(value, "still the PLACEHOLDER: paste the real jwk.x").not.toMatch(/PLACEHOLDER/);
+    expect(value, "must not be a placeholder").not.toMatch(/PLACEHOLDER/);
     expect(pinnedKeyBytes(PRODUCTION_KEY_ID, value), "bytes do not hash to the key id").not.toBeNull();
   });
 
