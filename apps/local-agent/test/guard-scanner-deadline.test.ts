@@ -44,8 +44,10 @@ const CONFIG: GuardConfig = {
   allowlists: { commands: [], paths: [], hosts: [] },
 };
 
+// timestamp is scan time; eventId / eventTs are set by scanSession only
+// (covered in guard-findings-v2.test.ts), not by matchAllRules.
 function strip(findings: Finding[]) {
-  return findings.map(({ timestamp: _t, ...rest }) => rest);
+  return findings.map(({ timestamp: _t, eventId: _e, eventTs: _et, ...rest }) => rest);
 }
 
 function collectLog() {

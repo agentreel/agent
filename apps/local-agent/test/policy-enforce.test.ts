@@ -1151,7 +1151,8 @@ describe("audit policy_decision event and v2 ingest upload", () => {
     const session = batch.sessions.find((s) => s.id === sid);
     expect(session).toBeDefined();
     expect(session!.guard_findings).toBeDefined();
-    expect(session!.guard_findings!.version).toBe(1);
+    // guard_findings v2 since agent 0.2.7.
+    expect(session!.guard_findings!.version).toBe(2);
     expect(session!.guard_findings!.findings.some((f) => f.rule_id === "FS001")).toBe(true);
 
     expect(session!.policy_decisions).toBeDefined();

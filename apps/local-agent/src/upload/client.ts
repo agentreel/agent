@@ -1,5 +1,22 @@
+import { appendFileSync } from "node:fs";
 import type { AgentConfig } from "../config.js";
 import type { PolicyDecisionRecord } from "../policy/enforce.js";
+import {
+  isSecureIngestUrl,
+  stripGuardFindingsForInsecureTransport,
+  type GuardFindingsV2,
+} from "./guard-findings-v2.js";
+import { ensureAgentreelDir, logPath } from "../paths.js";
+
+/** Appends one line to ~/.agentreel/agent.log. Never throws. */
+export function logUpload(message: string): void {
+  try {
+    ensureAgentreelDir();
+    appendFileSync(logPath(), `[${new Date().toISOString()}] upload: ${message}\n`);
+  } catch {
+    // Logging must never break an upload.
+  }
+}
 
 export interface IngestSession {
   id: string;
@@ -11,18 +28,12 @@ export interface IngestSession {
   total_tokens?: number | null;
   /** Who/where ran the agent (agent >= 0.1.7). Older servers ignore it. */
   attribution?: unknown;
-  /** AgentReel Guard findings (agent >= 0.2.0). Optional, additive field. */
-  guard_findings?: {
-    version: number;
-    risk_score: number;
-    findings: Array<{
-      rule_id: string;
-      severity: string;
-      category: string;
-      timestamp: number;
-      evidence: string;
-    }>;
-  };
+  /**
+   * AgentReel Guard findings. v2 since agent 0.2.7 (stable finding ids,
+   * event ids, fail-closed reasons, capped at 200 per session per batch).
+   * Older servers read only risk_score from it. Optional, additive field.
+   */
+  guard_findings?: GuardFindingsV2;
   /** AgentReel Govern policy decisions (v2, agent >= 0.3.0). Optional, additive field. */
   policy_decisions?: {
     version: 2;
@@ -56,6 +67,15 @@ export interface IngestResponse {
     retry_after_seconds?: number;
     message: string;
   };
+  /** Per-session guard_findings v2 storage outcome (servers with findings storage). */
+  guard_findings_results?: Array<{
+    session_id: string;
+    status: "stored" | "nothing_to_store" | "skipped";
+    stored: number;
+    duplicates: number;
+    dropped: number;
+    reason?: string;
+  }>;
 }
 
 export class IngestError extends Error {
@@ -91,6 +111,8 @@ export interface PostIngestOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Returns [0, 1); injectable so tests can pin the jitter. */
   random?: () => number;
+  /** Receives the agent.log line when findings are withheld on plain http. */
+  log?: (message: string) => void;
 }
 
 /**
@@ -139,6 +161,18 @@ export async function postIngest(
     throw new Error("Not linked. Run: agentreel link <key>");
   }
   const url = `${cfg.apiBaseUrl.replace(/\/$/, "")}/api/v1/sessions/ingest`;
+  // Guard findings carry command evidence: only over https, or plain http to
+  // this machine. Elsewhere the findings are stripped (risk_score kept) and
+  // the rest of the batch still uploads.
+  if (body.sessions && body.sessions.length > 0 && !isSecureIngestUrl(url)) {
+    const { sessions, stripped } = stripGuardFindingsForInsecureTransport(body.sessions);
+    if (stripped > 0) {
+      body = { ...body, sessions };
+      (opts.log ?? logUpload)(
+        `insecure_transport: ${stripped} guard finding(s) not uploaded because the API base URL is not https (only loopback may use http)`,
+      );
+    }
+  }
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? INGEST_TIMEOUT_MS;
   const maxAttempts = Math.max(1, opts.maxAttempts ?? INGEST_MAX_ATTEMPTS);

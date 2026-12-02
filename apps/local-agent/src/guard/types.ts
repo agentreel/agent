@@ -52,6 +52,14 @@ export interface Finding {
   evidence: string;
   /** "scan_timeout" when the rule hit the scan deadline and failed closed. */
   reason?: "scan_timeout" | "scan_budget_exceeded";
+  /**
+   * The event this finding came from (set by scanSession). For a
+   * scan_budget_exceeded finding it is the first unscanned event. Feeds the
+   * stable guard_findings v2 finding_id (agent >= 0.2.7).
+   */
+  eventId?: string;
+  /** Event time (ms) of eventId. `timestamp` stays the scan time. */
+  eventTs?: number;
   context?: {
     command?: string;
     file?: string;
