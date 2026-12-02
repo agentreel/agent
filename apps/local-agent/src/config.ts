@@ -36,6 +36,11 @@ export interface AgentConfig {
   attribution?: boolean;
   /** Random per-install salt used when hostnameMode is "hash". */
   installSalt?: string;
+  /**
+   * Extra policy signing public keys (key id to raw base64url `jwk.x`) for a
+   * self-hosted server. Ignored when apiBaseUrl is the production host.
+   */
+  policyPublicKeys?: Record<string, string>;
   schemaVersion: 1;
 }
 

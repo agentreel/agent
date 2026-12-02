@@ -9,6 +9,7 @@ import {
 } from "../paths.js";
 import { countEvents, getMeta, listHeldSessions, listRecentSessions, pendingByteSize } from "../db.js";
 import { isCaptureDisabledByEnv, readConfig } from "../config.js";
+import { policyStatusLines } from "../policy/signature-status.js";
 import { nativeCursorHooksInstalled } from "../cursor/hook-runner.js";
 import { resolveHostnameMode } from "../attribution.js";
 import { describeHeartbeatReason, heartbeatDecision, heartbeatHealth } from "../heartbeat/heartbeat.js";
@@ -72,6 +73,9 @@ export async function statusCommand(): Promise<void> {
   );
   console.log("  api base:      " + cfg.apiBaseUrl);
   console.log("  authenticated: " + (cfg.apiKey ? pc.green("yes") : pc.yellow("no")));
+  for (const line of policyStatusLines()) {
+    console.log(line.includes("policy alert:") ? pc.red(line) : line);
+  }
 
   // Capture state — surfaced at the top so the privacy switch is impossible to miss.
   if (cfg.paused) {

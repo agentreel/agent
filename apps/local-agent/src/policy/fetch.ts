@@ -4,11 +4,16 @@ import { ensureAgentreelDir, logPath, policyPath } from "../paths.js";
 import {
   clearTransientPolicyRejection,
   POLICY_REFRESH_INTERVAL_MS,
+  POLICY_STALE_MS,
   readCachedPolicy,
+  readCachedPolicyState,
+  readEnforcementMarker,
   shouldRefreshPolicy,
   writeCachedPolicyAtomic,
   writePolicyRejectionAtomic,
 } from "./cache.js";
+import { trustedPolicyKeys } from "./pinned-keys.js";
+import { normalizeEtagToken, verifyPolicySignature } from "./signature.js";
 import {
   getPolicyOrgId,
   repoSlugFromRemoteUrl,
@@ -22,9 +27,25 @@ export const POLICY_FETCH_TIMEOUT_MS = 10_000;
 
 export type FetchPolicyResult =
   | { status: "unlinked" }
-  | { status: "updated"; policy: Policy; etag: string; fetchedAt: number }
+  | {
+      status: "updated";
+      policy: Policy;
+      etag: string;
+      fetchedAt: number;
+      /** False only for an unsigned observe policy (it can never block). */
+      verified: boolean;
+      /** The verified signed body, to be cached as is. */
+      signed?: Record<string, unknown>;
+      verifiedAt?: number;
+    }
   | { status: "not_modified"; policy: Policy; etag: string; fetchedAt: number }
-  | { status: "invalid_policy"; error: string; keptCache: boolean }
+  | {
+      status: "invalid_policy";
+      error: string;
+      keptCache: boolean;
+      /** Set when the body was rejected for its signature (or as a signed rollback). */
+      signatureRejected?: { reason: string; claimedMode: string | null };
+    }
   | {
       status: "kept_cache";
       reason: string;
@@ -75,7 +96,12 @@ export async function fetchPolicy(
       return { status: "unlinked" };
     }
 
-    const cached = readCachedPolicy(cachePath);
+    const keys = trustedPolicyKeys(cfg);
+    const state = readCachedPolicyState(cachePath, keys);
+    // A signed cache that no longer verifies is not a usable cache.
+    const cached = state && state.verification !== "invalid_signature" ? state.entry : null;
+    const cachedVerified = state?.verification === "verified";
+    const marker = readEnforcementMarker(cachePath);
     // Do not send ?repo= until the policy cache is per-repo; a single global
     // cache cannot safely mix repo-scoped responses across working directories.
     const url = `${cfg.apiBaseUrl.replace(/\/$/, "")}/api/v1/policy`;
@@ -83,7 +109,18 @@ export async function fetchPolicy(
       accept: "application/json",
       authorization: `Bearer ${cfg.apiKey}`,
     };
-    if (cached?.etag) {
+    // Only a verified cache may be revalidated with a 304 (a 304 carries no
+    // signature). A legacy or unsigned cache fetches the full signed body,
+    // otherwise a 0.2.5 etag would 304 forever. A verified cache older than
+    // POLICY_STALE_MS also refetches in full, so endless 304s cannot pin it.
+    const verifiedAt = cached?.verified_at;
+    const sentIfNoneMatch =
+      cachedVerified &&
+      !!cached?.etag &&
+      typeof verifiedAt === "number" &&
+      verifiedAt <= nowFn() &&
+      nowFn() - verifiedAt <= POLICY_STALE_MS;
+    if (sentIfNoneMatch && cached) {
       headers["if-none-match"] = cached.etag;
     }
 
@@ -119,12 +156,24 @@ export async function fetchPolicy(
           keptCache: false,
         };
       }
+      if (!sentIfNoneMatch) {
+        log("received 304 Not Modified for an unconditional request; keeping last-known cache");
+        return {
+          status: "kept_cache",
+          reason: "http-304 without verified cache",
+          httpStatus: 304,
+          keptCache: true,
+        };
+      }
       const fetchedAt = nowFn();
+      // Keep the signed body exactly as cached; only the local fetch time moves.
       writeCachedPolicyAtomic(
         {
           policy: cached.policy,
           etag: cached.etag,
           fetched_at: fetchedAt,
+          ...(cached.signed ? { signed: cached.signed } : {}),
+          ...(cached.verified_at !== undefined ? { verified_at: cached.verified_at } : {}),
         },
         cachePath,
       );
@@ -166,6 +215,9 @@ export async function fetchPolicy(
         };
       }
 
+      // Verify before validatePolicy: validation rebuilds the object and drops
+      // the signature, so it cannot be checked afterwards.
+      const sig = verifyPolicySignature(body, keys);
       const validated = validatePolicy(body);
       if (!validated.ok) {
         log(
@@ -202,6 +254,75 @@ export async function fetchPolicy(
       }
 
       const policy = validated.value;
+
+      const rejectSignature = (
+        reason: "signature_invalid" | "signature_rollback",
+        code: string,
+        msg: string,
+      ): FetchPolicyResult => {
+        log(msg);
+        try {
+          writePolicyRejectionAtomic(
+            {
+              ts: nowFn(),
+              error: msg,
+              reason,
+              signature_reason: code,
+              claimed_mode: policy.mode,
+              ...(cached === null ? { no_cache: true } : {}),
+            },
+            cachePath,
+          );
+        } catch {
+          // Never fail fetch on sidecar write error.
+        }
+        return {
+          status: "invalid_policy",
+          error: msg,
+          keptCache: cached !== null,
+          signatureRejected: { reason: code, claimedMode: policy.mode },
+        };
+      };
+
+      if (!sig.ok) {
+        // The body's mode is untrusted. An unsigned observe policy can never
+        // block, so it is accepted only where it replaces nothing that
+        // enforces or verified (servers that do not sign yet, self-hosted).
+        // Anything else (enforce, an unknown mode read as enforce, or a body
+        // that would replace an enforcing or verified cache) is not installed.
+        const replaceable =
+          cached === null ||
+          (state?.verification === "unsigned" && cached.policy.mode !== "enforce");
+        const acceptUnsigned = policy.mode === "observe" && marker === null && replaceable;
+        if (!acceptUnsigned) {
+          const what =
+            cached === null
+              ? marker
+                ? "the enforcement lockdown stays in force"
+                : "it was not installed and org enforcement is off until a verified policy is cached"
+              : "keeping last-known cache";
+          return rejectSignature(
+            "signature_invalid",
+            sig.reason,
+            `rejected ${policy.mode} policy: signature did not verify (${sig.reason}); ${what}`,
+          );
+        }
+        log(
+          `installing an unsigned observe policy (${sig.reason}); it can only flag, never block`,
+        );
+      } else {
+        const headerEtag = normalizeEtagToken(res.headers.get("etag"));
+        if (headerEtag !== null && headerEtag !== policy.etag) {
+          return rejectSignature(
+            "signature_invalid",
+            "etag_mismatch",
+            `rejected ${policy.mode} policy: ETag header does not match the signed etag; ${
+              cached ? "keeping last-known cache" : "it was not installed"
+            }`,
+          );
+        }
+      }
+
       const cachedOrgId = getPolicyOrgId(cached?.policy);
       const incomingOrgId = getPolicyOrgId(policy);
 
@@ -259,13 +380,33 @@ export async function fetchPolicy(
         };
       }
 
+      if (
+        sig.ok &&
+        cachedVerified &&
+        cached !== null &&
+        state?.signedAt !== undefined &&
+        getPolicyOrgId(cached.policy) === incomingOrgId
+      ) {
+        const incomingTs = Date.parse(sig.signedAt);
+        const cachedTs = Date.parse(state.signedAt);
+        if (!Number.isFinite(incomingTs) || (Number.isFinite(cachedTs) && incomingTs < cachedTs)) {
+          return rejectSignature(
+            "signature_rollback",
+            "signed_at_rollback",
+            `rejected policy signed at ${sig.signedAt}, older than the cached policy signed at ${state.signedAt}; keeping last-known cache`,
+          );
+        }
+      }
+
       const etag = policy.etag;
       const fetchedAt = nowFn();
+      const signed = sig.ok ? (body as Record<string, unknown>) : undefined;
       writeCachedPolicyAtomic(
         {
           policy,
           etag,
           fetched_at: fetchedAt,
+          ...(signed ? { signed, verified_at: fetchedAt } : {}),
         },
         cachePath,
       );
@@ -275,6 +416,8 @@ export async function fetchPolicy(
         policy,
         etag,
         fetchedAt,
+        verified: sig.ok,
+        ...(signed ? { signed, verifiedAt: fetchedAt } : {}),
       };
     }
 

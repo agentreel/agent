@@ -34,6 +34,10 @@ import {
   type PolicySource,
 } from "../policy/cache.js";
 import {
+  describePolicySignature,
+  describeSignatureRejection,
+} from "../policy/signature-status.js";
+import {
   computeMaxPolicyApprovalExpiresS,
   computePreExecTimeoutS,
   getPolicyOrgId,
@@ -80,6 +84,8 @@ export interface DoctorReport {
   /** Set when the org enforces but its cached policy is missing, invalid or edited. */
   lockdownReason: string | null;
   lastRejection: PolicyRejectionRecord | null;
+  /** Signature state of the loaded policy (verified, unsigned, none). */
+  policySignature: string;
   expectedPreExecTimeoutS: number;
   maxPolicyApprovalExpiresS: number | null;
   needsReinit: boolean;
@@ -236,6 +242,7 @@ export function inspectDoctorState(opts: DoctorInspectOptions = {}): DoctorRepor
     enforcementActive,
     lockdownReason: loaded.lockdownReason ?? null,
     lastRejection,
+    policySignature: describePolicySignature(loaded),
     expectedPreExecTimeoutS,
     maxPolicyApprovalExpiresS,
     needsReinit: claudeNeedsReinit || cursorNeedsReinit,
@@ -331,6 +338,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     `  mode:           ${report.policyLoaded ? report.mode : pc.dim("none")}`,
     `  offline:        ${report.policyLoaded ? report.offline : pc.dim("none")}`,
     `  etag:           ${report.etag ?? pc.dim("none")}`,
+    `  signature:      ${report.policySignature}`,
     `  etag age:       ${report.etagAgeMs !== null ? report.etagAgeLabel : pc.dim("none")}${report.stale ? pc.yellow(" (stale > 24h)") : ""}`,
     `  hook timeout:   expected >= ${report.expectedPreExecTimeoutS}s on pre-exec hooks`,
     `  recorded:       ${recordedSummary}`,
@@ -367,8 +375,10 @@ export function formatDoctorReport(report: DoctorReport): string {
     const suffix = hasCachedServerPolicy
       ? "last known policy still in use"
       : "the rejected policy was not installed and org enforcement is off until a valid policy is cached";
-    const rejectionMsg =
-      report.lastRejection.reason === "no_org_ignored"
+    const signatureMsg = describeSignatureRejection(report.lastRejection);
+    const rejectionMsg = signatureMsg
+      ? signatureMsg
+      : report.lastRejection.reason === "no_org_ignored"
         ? report.lastRejection.error
         : report.lastRejection.reason === "org_mismatch_ignored"
           ? `${report.lastRejection.error}; run \`npx @agentreel/agent auth\` to switch orgs`

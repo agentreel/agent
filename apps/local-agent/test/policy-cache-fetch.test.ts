@@ -38,6 +38,9 @@ import {
 import { formatDoctorReport, inspectDoctorState } from "../src/commands/doctor.js";
 import { createPolicyRefresher } from "../src/commands/daemon.js";
 import type { AgentConfig } from "../src/config.js";
+import { signedCacheEntry, signedJson, trustTestKeyA } from "./policy-signing-helper.js";
+
+trustTestKeyA();
 
 function makePolicy(overrides: Partial<Policy> = {}): Policy {
   return {
@@ -263,7 +266,7 @@ describe("policy fetch and cache", () => {
       seenPath = req.url;
       seenIfNoneMatch = req.headers["if-none-match"] as string | undefined;
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(policy));
+      res.end(signedJson(policy));
     });
 
     try {
@@ -292,6 +295,8 @@ describe("policy fetch and cache", () => {
         policy,
         etag: "etag-200",
         fetched_at: now,
+        signed: expect.objectContaining({ etag: "etag-200", signature: expect.any(Object) }),
+        verified_at: now,
       });
     } finally {
       await srv.close();
@@ -303,7 +308,7 @@ describe("policy fetch and cache", () => {
     const t0 = 1_764_000_000_000;
     const t1 = t0 + 6 * 60_000;
     writeCachedPolicyAtomic(
-      { policy, etag: policy.etag, fetched_at: t0 },
+      signedCacheEntry(policy, t0),
       cachePath,
     );
 
@@ -352,7 +357,7 @@ describe("policy fetch and cache", () => {
       const logs: string[] = [];
       const srv = await startMockServer((_req, res) => {
         res.writeHead(statusCode, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "unavailable" }));
+        res.end(signedJson({ error: "unavailable" }));
       });
 
       try {
@@ -694,7 +699,7 @@ describe("initCommand policy fetch behaviour", () => {
       if (pathname === "/api/v1/policy") {
         policyCalls++;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(policy));
+        res.end(signedJson(policy));
         return;
       }
       res.writeHead(404);
@@ -741,7 +746,7 @@ describe("initCommand policy fetch behaviour", () => {
       if (pathname === "/api/v1/sessions/ingest") {
         ingestCalls++;
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(signedJson({ ok: true }));
         return;
       }
       if (pathname === "/api/v1/policy") {
@@ -815,7 +820,7 @@ describe("unsupported regex rejection on policy fetch and doctor output", () => 
     const srv = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
-        JSON.stringify(
+        signedJson(
           serveBad ? badPolicy : makePolicy({ etag: "etag-fixed-v3" }),
         ),
       );
@@ -923,7 +928,7 @@ describe("unsupported regex rejection on policy fetch and doctor output", () => 
 
     const srv = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(badPolicy));
+      res.end(signedJson(badPolicy));
     });
 
     const logs: string[] = [];
@@ -1021,7 +1026,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
     const srv = await startMockServer((req, res) => {
       seenUrls.push(req.url ?? "");
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(makePolicy({ etag: `etag-${seenUrls.length}` })));
+      res.end(signedJson(makePolicy({ etag: `etag-${seenUrls.length}` })));
     });
 
     try {
@@ -1067,7 +1072,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
     const t1 = t0 + 10 * 60_000;
     const cachedPolicy = makePolicy({ etag: "etag-304-clean", mode: "enforce" });
     writeCachedPolicyAtomic(
-      { policy: cachedPolicy, etag: cachedPolicy.etag, fetched_at: t0 },
+      signedCacheEntry(cachedPolicy, t0),
       cachePath,
     );
     writePolicyRejectionAtomic(
@@ -1125,7 +1130,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
 
     const srv = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(noOrgPayload));
+      res.end(signedJson(noOrgPayload));
     });
 
     try {
@@ -1248,7 +1253,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
     };
     const srv = await startMockServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(mismatchPayload));
+      res.end(signedJson(mismatchPayload));
     });
 
     try {
@@ -1472,7 +1477,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       seenUrls.push(req.url ?? "");
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
-        JSON.stringify({
+        signedJson({
           version: 1,
           etag: "etag-no-org-hobby",
           org_id: null,
@@ -1569,7 +1574,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       ],
     });
     writeCachedPolicyAtomic(
-      { policy: orgAPolicy, etag: orgAPolicy.etag, fetched_at: t0 },
+      signedCacheEntry(orgAPolicy, t0),
       cachePath,
     );
 
@@ -1601,25 +1606,25 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       if (step === 1) {
         // Attack 1: no-org 200 with fresh etag
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ...noOrgBase, etag: "etag-no-org" }));
+        res.end(signedJson({ ...noOrgBase, etag: "etag-no-org" }));
         return;
       }
       if (step === 2) {
         // Attack 2: no-org 200 reusing org_a's exact etag
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ...noOrgBase, etag: "etag-org-a" }));
+        res.end(signedJson({ ...noOrgBase, etag: "etag-org-a" }));
         return;
       }
       if (step === 3) {
         // Attack 3: org_b 200 with new etag
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ...orgBBase, etag: "etag-org-b" }));
+        res.end(signedJson({ ...orgBBase, etag: "etag-org-b" }));
         return;
       }
       if (step === 4) {
         // Attack 4: org_b 200 reusing org_a's exact etag
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ...orgBBase, etag: "etag-org-a" }));
+        res.end(signedJson({ ...orgBBase, etag: "etag-org-a" }));
         return;
       }
       // Attack 5: 304 response carrying an adversarial org_b ETag header
@@ -1771,18 +1776,18 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       if (pathname === "/api/v1/sessions/ingest") {
         if (authHeader === "Bearer ar_live_bad_key") {
           res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "unauthorized" }));
+          res.end(signedJson({ error: "unauthorized" }));
           return;
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(signedJson({ ok: true }));
         return;
       }
       if (pathname === "/api/v1/policy") {
         seenPolicyIfNoneMatch.push(req.headers["if-none-match"] as string | undefined);
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
-          JSON.stringify(
+          signedJson(
             authHeader === "Bearer ar_live_org_b_key" ? orgBPolicy : orgAPolicy,
           ),
         );
@@ -1887,7 +1892,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       const authHeader = req.headers.authorization;
       if (pathname === "/api/v1/sessions/ingest") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(signedJson({ ok: true }));
         return;
       }
       if (pathname === "/api/v1/policy") {
@@ -1898,7 +1903,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
         }
         if (policyMode === "invalid") {
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ version: 1, etag: "bad" }));
+          res.end(signedJson({ version: 1, etag: "bad" }));
           return;
         }
         if (policyMode === "drop") {
@@ -1907,7 +1912,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
         }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
-          JSON.stringify(
+          signedJson(
             authHeader === "Bearer ar_live_org_b_key" ? orgBPolicy : orgAPolicy,
           ),
         );
@@ -1971,7 +1976,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       mode: "observe",
     });
     writeCachedPolicyAtomic(
-      { policy: orgAPolicy, etag: orgAPolicy.etag, fetched_at: t0 },
+      signedCacheEntry(orgAPolicy, t0),
       cachePath,
     );
 
@@ -1980,7 +1985,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       step++;
       if (step === 1) {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(orgBPolicy));
+        res.end(signedJson(orgBPolicy));
         return;
       }
       if (step === 2) {
@@ -1989,7 +1994,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(orgAUpdated));
+      res.end(signedJson(orgAUpdated));
     });
 
     const doctorOpts = {
@@ -2062,12 +2067,12 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
       if (pathname === "/api/v1/sessions/ingest") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(signedJson({ ok: true }));
         return;
       }
       if (pathname === "/api/v1/policy") {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(authOrgB));
+        res.end(signedJson(authOrgB));
         return;
       }
       res.writeHead(404);
@@ -2153,7 +2158,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       allow: { commands: [], paths: [], repos: [] },
     };
     writeCachedPolicyAtomic(
-      { policy: orgAcmePolicy, etag: orgAcmePolicy.etag, fetched_at: t0 },
+      signedCacheEntry(orgAcmePolicy, t0),
       cachePath,
     );
 
@@ -2162,7 +2167,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
       step++;
       if (step === 1) {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(noOrgPayload));
+        res.end(signedJson(noOrgPayload));
         return;
       }
       if (step === 2) {
@@ -2171,7 +2176,7 @@ describe("govern API v1 (C1) additive fields, repo query, 304, no-org, org_id, e
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify(orgAcmeUpdated));
+      res.end(signedJson(orgAcmeUpdated));
     });
 
     const doctorOpts = {

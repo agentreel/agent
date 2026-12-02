@@ -5,7 +5,9 @@ import { policyPath } from "../paths.js";
 import {
   clearCachedPolicy,
   clearPolicyRejection,
+  readPolicyRejection,
   writeCachedPolicyAtomic,
+  writePolicyRejectionAtomic,
 } from "../policy/cache.js";
 import { fetchPolicy, type FetchPolicyResult } from "../policy/fetch.js";
 import { postIngest } from "../upload/client.js";
@@ -85,10 +87,32 @@ async function replacePolicyCacheForAuth(
     const staged = await fetchPolicy({ config: cfg, cachePath: stagingPath });
     if (staged.status === "updated") {
       writeCachedPolicyAtomic(
-        { policy: staged.policy, etag: staged.etag, fetched_at: staged.fetchedAt },
+        {
+          policy: staged.policy,
+          etag: staged.etag,
+          fetched_at: staged.fetchedAt,
+          ...(staged.signed
+            ? { signed: staged.signed, verified_at: staged.verifiedAt ?? staged.fetchedAt }
+            : {}),
+        },
         cachePath,
       );
       clearPolicyRejection(cachePath);
+    } else if (staged.status === "invalid_policy" && staged.signatureRejected) {
+      // Keep the record next to the real cache so doctor and status show it.
+      const record = readPolicyRejection(stagingPath);
+      if (record) {
+        try {
+          writePolicyRejectionAtomic(record, cachePath);
+        } catch {
+          // Best effort.
+        }
+      }
+      console.error(
+        pc.red("✗") +
+          ` The server's ${staged.signatureRejected.claimedMode ?? ""} policy failed signature verification (${staged.signatureRejected.reason}); it was not installed. Keeping the previously cached policy, if any. Run \`npx @agentreel/agent doctor\` for details.`,
+      );
+      process.exitCode = 1;
     } else {
       console.error(
         pc.yellow("!") +

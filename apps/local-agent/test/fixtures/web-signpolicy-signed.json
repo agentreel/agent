@@ -1,0 +1,75 @@
+{
+  "_note": "TEST KEY ONLY. Produced by agentreel/web signPolicy (apps/web/lib/govern/policy-signing.ts at 1b20713) with a throwaway in-memory Ed25519 key that was never stored. Only the public key is kept.",
+  "key_id": "ed25519-9b0dec807e90ceb0",
+  "public_key_b64url": "VnmZfPyH26dPHHhS72EWAI3pgww3aoQ6DQ9c91Rb9nU",
+  "enforce": {
+    "version": 1,
+    "etag": "p1-0123456789abcdef01234567",
+    "workspace_id": "11111111-1111-4111-8111-111111111111",
+    "org_id": "11111111-1111-4111-8111-111111111111",
+    "updated_at": "2026-11-27T23:00:00.000Z",
+    "fetched_at": "2026-11-27T23:05:00.000Z",
+    "mode": "enforce",
+    "offline": "last_known",
+    "builtin": {
+      "GIT001": {
+        "enabled": true,
+        "action": "block",
+        "severity": "high"
+      }
+    },
+    "custom": [],
+    "allow": {
+      "commands": [
+        "git status"
+      ],
+      "paths": [],
+      "repos": []
+    },
+    "approval_defaults": {
+      "expires_s": 120,
+      "offline_fallback": "deny"
+    },
+    "signature": {
+      "alg": "Ed25519",
+      "key_id": "ed25519-9b0dec807e90ceb0",
+      "signed_at": "2026-11-27T23:05:00.000Z",
+      "value": "DcgMXn6pJqLAp7PlFaxAKgW1GCYF33lpbE8tlCvAKw3wvgP85gFKv0M_NR6Q8xtqEjCGIEkaTZF7Pvf7h-q2Dw"
+    }
+  },
+  "observe": {
+    "version": 1,
+    "etag": "p1-aaaaaaaaaaaaaaaaaaaaaaaa",
+    "workspace_id": "11111111-1111-4111-8111-111111111111",
+    "org_id": "11111111-1111-4111-8111-111111111111",
+    "updated_at": "2026-11-27T23:00:00.000Z",
+    "fetched_at": "2026-11-27T23:05:00.000Z",
+    "mode": "observe",
+    "offline": "last_known",
+    "builtin": {
+      "GIT001": {
+        "enabled": true,
+        "action": "block",
+        "severity": "high"
+      }
+    },
+    "custom": [],
+    "allow": {
+      "commands": [
+        "git status"
+      ],
+      "paths": [],
+      "repos": []
+    },
+    "approval_defaults": {
+      "expires_s": 120,
+      "offline_fallback": "deny"
+    },
+    "signature": {
+      "alg": "Ed25519",
+      "key_id": "ed25519-9b0dec807e90ceb0",
+      "signed_at": "2026-11-27T23:10:00.000Z",
+      "value": "4iJnne__TTP2IWrLdh1xvR4d4O3XcR-wuKcSDdlAQb7b4BuQZndNmYRibZC0zyNmzxaTvnt3_G3I_TI_1OC2Dw"
+    }
+  }
+}
