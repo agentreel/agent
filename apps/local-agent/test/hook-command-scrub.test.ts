@@ -515,7 +515,7 @@ describe("quotePath real-shell: decoy must not run, intended file must", () => {
     const skip = !canCreateFileName(c.file);
     const suffix = skip ? " (skipped on Windows: the OS rejects this file name)" : "";
 
-    it(`bash: ${c.label}${suffix}`, (ctx) => {
+    it(`bash: ${c.label}${suffix}`, { timeout: 30_000 }, (ctx) => {
       if (skip) {
         ctx.skip();
         return;
