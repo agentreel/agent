@@ -12,10 +12,13 @@ import { dirname } from "node:path";
 import { RULES } from "../guard/rules.js";
 import type { GuardConfig } from "../guard/types.js";
 import { guardConfigPath as defaultGuardConfigPath, policyPath } from "../paths.js";
+import { trustedPolicyKeys } from "./pinned-keys.js";
+import { verifyPolicySignature, type PolicyPublicKeys } from "./signature.js";
 import {
   isNoOrgPolicy,
   isValidSeverity,
   validateCachedPolicyFile,
+  validatePolicy,
   type BuiltinRuleOverride,
   type CachedPolicyFile,
   type Policy,
@@ -38,9 +41,27 @@ export interface LoadedPolicy {
   fetchedAt: number | null;
   /** Why the lockdown policy is in force (source "enforced_lockdown" only). */
   lockdownReason?: LockdownReason;
+  /**
+   * Signature state of a server cache (source "server_cache" only): "verified"
+   * when the cached signed body verified against a pinned key on this load,
+   * "unsigned" for a 0.2.5-era cache or an unsigned observe policy.
+   */
+  verification?: CachedPolicyVerification;
+  keyId?: string;
+  signedAt?: string;
 }
 
-export type LockdownReason = "policy_missing" | "policy_invalid" | "policy_edited";
+/**
+ * policy_unverified: the org enforces, but the cached policy's signature no
+ * longer verifies, or a cache without a signature replaced a verified one.
+ */
+export type LockdownReason =
+  | "policy_missing"
+  | "policy_invalid"
+  | "policy_edited"
+  | "policy_unverified";
+
+export type CachedPolicyVerification = "verified" | "unsigned";
 
 export interface PolicyAgeInfo {
   ageMs: number;
@@ -51,7 +72,11 @@ export type PolicyRejectionReason =
   | "unsupported_regex"
   | "invalid_policy"
   | "no_org_ignored"
-  | "org_mismatch_ignored";
+  | "org_mismatch_ignored"
+  /** A 200 whose Ed25519 signature is missing, malformed, unpinned or wrong (or whose etag disagrees). */
+  | "signature_invalid"
+  /** A verified 200 signed earlier than the cached verified policy for the same org. */
+  | "signature_rollback";
 
 export interface PolicyRejectionRecord {
   ts: number;
@@ -60,6 +85,12 @@ export interface PolicyRejectionRecord {
   condition_index?: number;
   cached_org_id?: string;
   incoming_org_id?: string | null;
+  /** Signature failure code (signature_invalid only), e.g. "bad_signature". */
+  signature_reason?: string;
+  /** The mode the rejected, unverified body claimed. */
+  claimed_mode?: string;
+  /** True when no usable policy was cached at the time of the rejection. */
+  no_cache?: boolean;
   reason: PolicyRejectionReason;
 }
 
@@ -68,6 +99,8 @@ const POLICY_REJECTION_REASONS = new Set<string>([
   "invalid_policy",
   "no_org_ignored",
   "org_mismatch_ignored",
+  "signature_invalid",
+  "signature_rollback",
 ]);
 
 export function policyRejectionPath(cachePath: string = policyPath()): string {
@@ -107,6 +140,11 @@ export function readPolicyRejection(
       parsed.incoming_org_id === null
         ? { incoming_org_id: parsed.incoming_org_id }
         : {}),
+      ...(typeof parsed.signature_reason === "string"
+        ? { signature_reason: parsed.signature_reason }
+        : {}),
+      ...(typeof parsed.claimed_mode === "string" ? { claimed_mode: parsed.claimed_mode } : {}),
+      ...(parsed.no_cache === true ? { no_cache: true } : {}),
     };
   } catch {
     return null;
@@ -192,13 +230,20 @@ export function clearCachedPolicy(cachePath: string = policyPath()): void {
  * clearCachedPolicy) or a fetched non-enforcing policy removes it.
  */
 export interface EnforcementMarker {
-  version: 1;
+  /** 2 once the cached enforcing policy was signature-verified. */
+  version: 1 | 2;
   org_id?: string | null;
   workspace_id: string | null;
   org_name?: string;
   org_slug?: string;
   policy_sha256: string;
   since: number;
+  /**
+   * Key id of the last verified enforcing policy. While set, a cache without a
+   * verifying signature is not trusted (lockdown "policy_unverified"), so a
+   * hand-written 0.2.5-shaped cache cannot replace a verified one.
+   */
+  verified_key_id?: string;
 }
 
 export function enforcementMarkerPath(cachePath: string = policyPath()): string {
@@ -260,16 +305,26 @@ function isEnforcingOrgPolicy(policy: Policy): boolean {
   return policy.mode === "enforce" && !isNoOrgPolicy(policy);
 }
 
-function writeEnforcementMarkerAtomic(policy: Policy, rawPolicy: unknown, cachePath: string): void {
+function writeEnforcementMarkerAtomic(
+  policy: Policy,
+  rawPolicy: unknown,
+  cachePath: string,
+  verifiedKeyId?: string,
+): void {
   const existing = readEnforcementMarker(cachePath);
+  // Once verified, stay verified: an unsigned write never lowers the bar.
+  const keyId =
+    verifiedKeyId ??
+    (existing && typeof existing.verified_key_id === "string" ? existing.verified_key_id : undefined);
   const marker: EnforcementMarker = {
-    version: 1,
+    version: keyId ? 2 : 1,
     ...(policy.org_id !== undefined ? { org_id: policy.org_id } : {}),
     workspace_id: policy.workspace_id,
     ...(policy.org_name !== undefined ? { org_name: policy.org_name } : {}),
     ...(policy.org_slug !== undefined ? { org_slug: policy.org_slug } : {}),
     policy_sha256: policySha256(rawPolicy),
     since: existing && existing.since > 0 ? existing.since : Date.now(),
+    ...(keyId ? { verified_key_id: keyId } : {}),
   };
   const target = enforcementMarkerPath(cachePath);
   const tmp = `${target}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`;
@@ -287,9 +342,10 @@ function writeEnforcementMarkerAtomic(policy: Policy, rawPolicy: unknown, cacheP
 }
 
 /** Keeps the marker in step with a policy the agent itself just cached. */
-function syncEnforcementMarker(policy: Policy, cachePath: string): void {
+function syncEnforcementMarker(entry: CachedPolicyFile, cachePath: string): void {
+  const policy = entry.policy;
   if (isEnforcingOrgPolicy(policy)) {
-    writeEnforcementMarkerAtomic(policy, policy, cachePath);
+    writeEnforcementMarkerAtomic(policy, policy, cachePath, signedKeyId(entry.signed));
   } else {
     clearEnforcementMarker(cachePath);
   }
@@ -348,8 +404,56 @@ function rawCachedPolicy(cachePath: string): unknown {
   }
 }
 
+function signedKeyId(signed: Record<string, unknown> | undefined): string | undefined {
+  const sig = signed?.signature;
+  if (!sig || typeof sig !== "object" || Array.isArray(sig)) return undefined;
+  const keyId = (sig as Record<string, unknown>).key_id;
+  return typeof keyId === "string" ? keyId : undefined;
+}
+
+export interface CachedPolicyState {
+  /** For "verified", `policy` and `etag` come from the re-verified signed body. */
+  entry: CachedPolicyFile;
+  verification: CachedPolicyVerification | "invalid_signature";
+  keyId?: string;
+  signedAt?: string;
+}
+
+/**
+ * Reads the cache and re-verifies its signed body. "verified": the signed body
+ * verified and `entry.policy` is derived from it (the plain `policy` field is
+ * not trusted). "unsigned": a 0.2.5-era cache or an unsigned observe policy.
+ * "invalid_signature": a signed body that no longer verifies (edited, or its
+ * key was unpinned). Never throws.
+ */
+export function readCachedPolicyState(
+  cachePath: string = policyPath(),
+  keys?: PolicyPublicKeys,
+): CachedPolicyState | null {
+  const entry = readCachedPolicy(cachePath);
+  if (!entry) return null;
+  if (!entry.signed) return { entry, verification: "unsigned" };
+  let trusted: PolicyPublicKeys;
+  try {
+    trusted = keys ?? trustedPolicyKeys();
+  } catch {
+    return { entry, verification: "invalid_signature" };
+  }
+  const check = verifyPolicySignature(entry.signed, trusted);
+  if (!check.ok) return { entry, verification: "invalid_signature" };
+  const fromSigned = validatePolicy(entry.signed, { skipRegexValidation: true });
+  if (!fromSigned.ok) return { entry, verification: "invalid_signature" };
+  return {
+    entry: { ...entry, policy: fromSigned.value, etag: fromSigned.value.etag },
+    verification: "verified",
+    keyId: check.keyId,
+    signedAt: check.signedAt,
+  };
+}
+
 /**
  * Atomically writes the cached policy file with 0600 permissions (temp file then rename).
+ * Callers set `signed` only for a body whose signature they just verified.
  */
 export function writeCachedPolicyAtomic(
   entry: CachedPolicyFile,
@@ -369,7 +473,7 @@ export function writeCachedPolicyAtomic(
       // Non-Unix filesystem without mode bits: best effort.
     }
     renameSync(tmpPath, cachePath);
-    syncEnforcementMarker(entry.policy, cachePath);
+    syncEnforcementMarker(entry, cachePath);
   } catch (err) {
     try {
       unlinkSync(tmpPath);
@@ -478,7 +582,7 @@ export function loadEffectivePolicy(
   const cachePath = opts.cachePath ?? policyPath();
   const guardConfigPath = opts.guardConfigPath ?? defaultGuardConfigPath();
 
-  const cached = readCachedPolicy(cachePath);
+  const state = readCachedPolicyState(cachePath);
   const marker = readEnforcementMarker(cachePath);
   if (marker) {
     const lockdown = (lockdownReason: LockdownReason): LoadedPolicy => ({
@@ -488,27 +592,48 @@ export function loadEffectivePolicy(
       fetchedAt: null,
       lockdownReason,
     });
-    if (!cached) {
+    if (!state) {
       return lockdown(existsSync(cachePath) ? "policy_invalid" : "policy_missing");
     }
     if (policySha256(rawCachedPolicy(cachePath)) !== marker.policy_sha256) {
       return lockdown("policy_edited");
     }
-  } else if (cached && isEnforcingOrgPolicy(cached.policy)) {
+    if (state.verification === "invalid_signature") {
+      return lockdown("policy_unverified");
+    }
+    if (marker.verified_key_id && state.verification !== "verified") {
+      return lockdown("policy_unverified");
+    }
+  } else if (
+    state &&
+    state.verification !== "invalid_signature" &&
+    isEnforcingOrgPolicy(state.entry.policy)
+  ) {
     // First load of an enforcing policy cached before this agent version
     // wrote markers: record it now (trust on first use).
     try {
-      writeEnforcementMarkerAtomic(cached.policy, rawCachedPolicy(cachePath), cachePath);
+      writeEnforcementMarkerAtomic(
+        state.entry.policy,
+        rawCachedPolicy(cachePath),
+        cachePath,
+        state.verification === "verified" ? state.keyId : undefined,
+      );
     } catch {
       // Best effort; the next policy refresh writes it too.
     }
   }
-  if (cached) {
+  // A signed cache that no longer verifies, with no enforcement marker, is
+  // treated as no server cache at all.
+  if (state && state.verification !== "invalid_signature") {
+    const cached = state.entry;
     return {
       source: "server_cache",
       policy: cached.policy,
       etag: cached.etag,
       fetchedAt: cached.fetched_at,
+      verification: state.verification,
+      ...(state.keyId ? { keyId: state.keyId } : {}),
+      ...(state.signedAt ? { signedAt: state.signedAt } : {}),
     };
   }
 

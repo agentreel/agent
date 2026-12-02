@@ -68,6 +68,16 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 | `~/.claude/settings.json` | Hooks added by `agentreel init`                   |
 | `~/.cursor/hooks.json`    | Hooks added by `agentreel init`                   |
 | `<workspace>/.agentreelignore` | Per-project exclusions, gitignore syntax     |
+| `~/.agentreel/policy.json`| Cached org policy, including the server's signed body |
+
+## Signed org policies
+
+The org policy from `GET /api/v1/policy` carries an Ed25519 signature. The agent verifies it against public keys pinned in this release (`src/policy/pinned-keys.ts`, keyed by `key_id`) before installing it, and verifies the cached copy again on every load. It never fetches keys from the server.
+
+- A policy whose signature is missing, wrong, or made with an unpinned key is not installed. The last verified policy stays in force. If none exists, nothing is installed and `agentreel doctor` and `agentreel status` say so.
+- An unsigned policy is accepted only in observe mode (it can never block), and only when it would not replace a verified or enforcing policy. This keeps servers that do not sign yet working.
+- A verified policy signed earlier than the cached one for the same org is rejected as a possible replay.
+- Self-hosted servers can add their own keys with `policyPublicKeys` (key id to base64url public key) in `~/.agentreel/config.json`. These are ignored for `api.agentreel.dev`.
 
 ## Privacy
 

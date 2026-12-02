@@ -28,7 +28,7 @@ function formatSourceLabel(source: PolicySource): string {
     case "none":
       return "none";
     case "enforced_lockdown":
-      return "lockdown (org enforces, cached policy missing, invalid or edited)";
+      return "lockdown (org enforces, cached policy missing, invalid, edited or unverified)";
   }
 }
 

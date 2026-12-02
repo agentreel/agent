@@ -255,6 +255,15 @@ export interface CachedPolicyFile {
   policy: Policy;
   etag: string;
   fetched_at: number;
+  /**
+   * The server's signed response body exactly as parsed (signature included).
+   * Present only when its Ed25519 signature verified. It is re-verified on
+   * every load and is the source of truth for `policy`. Absent on caches
+   * written by 0.2.5 and earlier, and on unsigned observe policies.
+   */
+  signed?: Record<string, unknown>;
+  /** Local ms time of the last 200 whose signature verified. */
+  verified_at?: number;
 }
 
 export type ValidationResult<T> =
@@ -823,6 +832,12 @@ export function validateCachedPolicyFile(
       policy: validatedPolicy.value,
       etag: input.etag,
       fetched_at: input.fetched_at,
+      ...(isPlainObject(input.signed) ? { signed: input.signed } : {}),
+      ...(typeof input.verified_at === "number" &&
+      Number.isFinite(input.verified_at) &&
+      input.verified_at >= 0
+        ? { verified_at: input.verified_at }
+        : {}),
     },
   };
 }
