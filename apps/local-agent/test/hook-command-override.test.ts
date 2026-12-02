@@ -362,7 +362,7 @@ describe("AGENTREEL_HOOK_COMMAND real-shell: decoy must not run, intended file m
     const skip = !canCreateFileName(c.file);
     const suffix = skip ? " (skipped on Windows: the OS rejects this file name)" : "";
 
-    it(`bash override: ${c.label}${suffix}`, (ctx) => {
+    it(`bash override: ${c.label}${suffix}`, { timeout: 30_000 }, (ctx) => {
       if (skip) {
         ctx.skip();
         return;

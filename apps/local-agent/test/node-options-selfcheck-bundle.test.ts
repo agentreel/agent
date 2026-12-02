@@ -262,7 +262,10 @@ function cachePolicy(home: string): void {
   );
 }
 
-describe("built bundle: a visible bad NODE_OPTIONS or execArgv preload is denied", () => {
+// Windows Node 22 CI (run 46913658303, job 143575606853): spawning the
+// built CLI, especially with an --import preload, can exceed vitest's
+// default 5s timeout. 30s matches the other hook self-check spawn tests.
+describe("built bundle: a visible bad NODE_OPTIONS or execArgv preload is denied", { timeout: 30_000 }, () => {
   const visible: Array<[string, string]> = [
     [`--require=${touchCjs}`, touchCjs],
     [`-r ${touchCjs}`, touchCjs],
@@ -343,7 +346,7 @@ describe("built bundle: a visible bad NODE_OPTIONS or execArgv preload is denied
   });
 });
 
-describe("built bundle: a preload that deletes NODE_OPTIONS", () => {
+describe("built bundle: a preload that deletes NODE_OPTIONS", { timeout: 30_000 }, () => {
   const deleting: Array<[string, string]> = [
     ["--require", `--require=${deleteCjs}`],
     ["-r", `-r ${deleteCjs}`],
@@ -464,7 +467,7 @@ describe("built bundle: a preload that deletes NODE_OPTIONS", () => {
   }
 });
 
-describe("built bundle: npm injects NODE_OPTIONS after env -u unless the command scrubs it", () => {
+describe("built bundle: npm injects NODE_OPTIONS after env -u unless the command scrubs it", { timeout: 30_000 }, () => {
   function writeMockNpx(dir: string): string {
     mkdirSync(dir, { recursive: true });
     const script = join(dir, "npx-mock.cjs");
@@ -601,7 +604,7 @@ describe("built bundle: npm injects NODE_OPTIONS after env -u unless the command
   });
 });
 
-describe("built bundle: installed commands run through the host shell, including a path with spaces", () => {
+describe("built bundle: installed commands run through the host shell, including a path with spaces", { timeout: 30_000 }, () => {
   function spacedPrefix(): string {
     // Stay under node_modules/.cache so the copied bundle still resolves
     // better-sqlite3 from the package, while the path itself contains spaces.
@@ -652,7 +655,7 @@ describe("built bundle: installed commands run through the host shell, including
   });
 });
 
-describe("built bundle: encoding and shell-literal paths", () => {
+describe("built bundle: encoding and shell-literal paths", { timeout: 30_000 }, () => {
   it("Cursor hook accepts non-ASCII hook JSON (é 日本 😀)", () => {
     const home = freshHome();
     cachePolicy(home);
