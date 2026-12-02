@@ -7,7 +7,7 @@ useDefault = true
 # files and only to the rules that currently hit them.
 [[allowlists]]
 description = "Fake secrets in local-agent test fixtures"
-targetRules = ["generic-api-key", "private-key", "stripe-access-token"]
+targetRules = ["generic-api-key", "private-key", "stripe-access-token", "curl-auth-header"]
 paths = [
   '''^apps/local-agent/test/[^/]+\.test\.ts$''',
   '''^apps/local-agent/test/fixtures/[^/]+\.json$''',

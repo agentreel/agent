@@ -1,6 +1,7 @@
 import { getMeta, holdSessions, setMeta } from "../db.js";
 import { readConfig } from "../config.js";
-import { IngestError, postIngest, type IngestResponse } from "./client.js";
+import { IngestError, logUpload, postIngest, type IngestResponse } from "./client.js";
+import { summarizeGuardFindingsResults } from "./guard-findings-v2.js";
 import { MAX_BATCH_BYTES, MAX_BATCH_EVENTS, markUploaded, takePendingBatch } from "./queue.js";
 
 export const META_LAST_SYNC_AT = "last_sync_at";
@@ -114,6 +115,8 @@ export async function flushOnce(): Promise<FlushResult> {
   try {
     const res = await postIngest(cfg, { sessions: batch.sessions, events: batch.events });
     const held = applyIngestResponse(batch, res);
+    const findingsLine = summarizeGuardFindingsResults(res.guard_findings_results);
+    if (findingsLine) logUpload(findingsLine);
     recordSuccess();
     return {
       uploadedEvents: res.events_written ?? 0,

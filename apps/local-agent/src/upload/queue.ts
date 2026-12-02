@@ -11,6 +11,7 @@ import { capPayloadFields } from "./payload-caps.js";
 import { readGuardConfig } from "../guard/config.js";
 import type { PolicyDecisionRecord } from "../policy/enforce.js";
 import { scrubAny } from "../redact/scrubber.js";
+import { buildGuardFindingsV2 } from "./guard-findings-v2.js";
 
 interface DBSessionRow {
   id: string;
@@ -137,17 +138,7 @@ export function takePendingBatch(
         budget: scanBudget,
       });
 
-      base.guard_findings = {
-        version: 1,
-        risk_score: summary.riskScore,
-        findings: summary.findings.map((f) => ({
-          rule_id: f.ruleId,
-          severity: f.severity,
-          category: f.category,
-          timestamp: f.timestamp,
-          evidence: f.evidence,
-        })),
-      };
+      base.guard_findings = buildGuardFindingsV2(s.id, summary, parsedEvents.length);
     }
 
     if (decisionEvents.length > 0) {

@@ -185,6 +185,7 @@ export function scanSession(
   const hostsContacted = new Set<string>();
   const criticalPaths = new Set<string>();
   const unscanned: MatchContext[] = [];
+  let firstUnscanned: AgentEvent | undefined;
 
   for (let i = 0; i < events.length; i++) {
     const event = events[i];
@@ -212,6 +213,7 @@ export function scanSession(
     const remainingMs = opts.budget ? opts.budget.remainingMs() : Infinity;
     if (remainingMs <= 0) {
       unscanned.push(context);
+      firstUnscanned ??= event;
       continue;
     }
 
@@ -239,6 +241,10 @@ export function scanSession(
     // A timeout in the rule pass fails closed. A timeout in the blast-radius
     // pass (informational stats, not a verdict) keeps what was collected.
     const result = pass.finish(!run.ok && !blastPhase);
+    for (const f of result.findings) {
+      f.eventId = event.id;
+      f.eventTs = event.ts;
+    }
     allFindings.push(...result.findings);
     if (result.timedOut) {
       timedOutEventIds.push(event.id);
@@ -255,6 +261,12 @@ export function scanSession(
       readGuardConfig(),
       opts.budget.totalMs,
     );
+    for (const f of failed.findings) {
+      if (firstUnscanned) {
+        f.eventId = firstUnscanned.id;
+        f.eventTs = firstUnscanned.ts;
+      }
+    }
     allFindings.push(...failed.findings);
     opts.budget.unscannedEvents += unscanned.length;
     opts.budget.unscannedSessions += 1;

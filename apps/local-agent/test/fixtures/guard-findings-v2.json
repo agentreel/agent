@@ -1,0 +1,72 @@
+{
+  "sessions": [
+    {
+      "id": "sess-fixture",
+      "tool": "claude-code",
+      "started_at": 1796000000000,
+      "cwd": "/Users/maya/code/acme-api",
+      "guard_findings": {
+        "version": 2,
+        "risk_score": 100,
+        "scanned_events": 4,
+        "unscanned_events": 0,
+        "dropped": 0,
+        "findings": [
+          {
+            "finding_id": "28714cc5b79c82b34679f0bdab426f3d",
+            "event_id": "evt-0001",
+            "rule_id": "DB001",
+            "severity": "critical",
+            "category": "database-destruction",
+            "ts": 1796000000000,
+            "evidence": "psql -c 'DROP TABLE users;' -- password: [REDACTED:password]"
+          },
+          {
+            "finding_id": "fd245e92b8e508ba62131bb2567dec80",
+            "event_id": "evt-0002",
+            "rule_id": "FS001",
+            "severity": "critical",
+            "category": "filesystem-destruction",
+            "ts": 1796000001000,
+            "evidence": "rm -rf /Users/maya/code/acme-api/dist /"
+          },
+          {
+            "finding_id": "127ff7c7d5be15e0d8a8ebd47887f6b7",
+            "event_id": "evt-0003",
+            "rule_id": "GIT001",
+            "severity": "high",
+            "category": "git-tampering",
+            "ts": 1796000002000,
+            "evidence": "git push --force origin main"
+          }
+        ]
+      }
+    },
+    {
+      "id": "sess-budget",
+      "tool": "claude-code",
+      "started_at": 1796000000000,
+      "cwd": "/Users/maya/code/acme-api",
+      "guard_findings": {
+        "version": 2,
+        "risk_score": 40,
+        "scanned_events": 0,
+        "unscanned_events": 2,
+        "dropped": 0,
+        "findings": [
+          {
+            "finding_id": "0fcde761ef7acc270d3acc020e38f076",
+            "event_id": "evt-0101",
+            "rule_id": "DB001",
+            "severity": "critical",
+            "category": "database-destruction",
+            "ts": 1796000010000,
+            "evidence": "scan_budget_exceeded: 2 event(s) not scanned within the 0ms batch scan budget; counted as a match",
+            "reason": "scan_budget_exceeded",
+            "occurrences": 1
+          }
+        ]
+      }
+    }
+  ]
+}
