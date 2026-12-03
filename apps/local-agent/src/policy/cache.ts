@@ -11,7 +11,16 @@ import {
 import { dirname } from "node:path";
 import { RULES } from "../guard/rules.js";
 import type { GuardConfig } from "../guard/types.js";
+import { readConfig } from "../config.js";
 import { guardConfigPath as defaultGuardConfigPath, policyPath } from "../paths.js";
+import {
+  clearEnforcingOrgState,
+  isNotOlderThanState,
+  readEnforcingOrgState,
+  resolveEnforcingOrgStatePath,
+  writeEnforcingOrgState,
+  type EnforcingOrgState,
+} from "./enforcing-org-state.js";
 import { trustedPolicyKeys } from "./pinned-keys.js";
 import { verifyPolicySignature, type PolicyPublicKeys } from "./signature.js";
 import {
@@ -32,7 +41,13 @@ export type PolicySource =
   | "local_fallback"
   | "none"
   /** The org enforces, but its cached policy is missing, unreadable, invalid or edited. */
-  | "enforced_lockdown";
+  | "enforced_lockdown"
+  /**
+   * A key is linked but no verified org policy was ever cached on this machine
+   * (and nothing says it was enforcing): only HIGH_RISK_RULE_IDS block until
+   * the first successful fetch.
+   */
+  | "linked_unfetched";
 
 export interface LoadedPolicy {
   source: PolicySource;
@@ -62,6 +77,28 @@ export type LockdownReason =
   | "policy_unverified";
 
 export type CachedPolicyVerification = "verified" | "unsigned";
+
+/**
+ * Built-in rules that block on a linked machine that has not cached its org
+ * policy yet (source "linked_unfetched"). Every built-in rule with severity
+ * "critical" in guard/rules.ts plus GIT001 (force push to main): destructive,
+ * hard to undo, and rare in normal work. Everything else keeps running so a
+ * linked personal or observe user is never blocked by a first-run fetch
+ * failure. test/policy-fail-closed-cache.test.ts pins this list against the
+ * catalog.
+ */
+export const HIGH_RISK_RULE_IDS: readonly string[] = Object.freeze([
+  "FS001",
+  "DB001",
+  "DB002",
+  "CLOUD001",
+  "CLOUD002",
+  "CLOUD003",
+  "CLOUD004",
+  "CLOUD005",
+  "MULTI001",
+  "GIT001",
+]);
 
 export interface PolicyAgeInfo {
   ageMs: number;
@@ -209,6 +246,11 @@ export function clearTransientPolicyRejection(
   clearPolicyRejection(cachePath);
 }
 
+/**
+ * Removes the cache, its rejection sidecar and the policy.json.enforced.json
+ * marker. It never touches the sticky enforcing-org state
+ * (enforcing-org-state.ts), so `logout` cannot switch enforcement off.
+ */
 export function clearCachedPolicy(cachePath: string = policyPath()): void {
   try {
     if (existsSync(cachePath)) {
@@ -226,8 +268,10 @@ export function clearCachedPolicy(cachePath: string = policyPath()): void {
  * whenever the agent itself caches an enforcing org policy and records a hash
  * of that policy. While it exists, a missing, unreadable, invalid or edited
  * policy.json loads a lockdown policy (every built-in rule blocks) instead of
- * silently falling back to observe. Only explicit `auth`/`logout` (through
- * clearCachedPolicy) or a fetched non-enforcing policy removes it.
+ * silently falling back to observe. Explicit `auth`/`logout` (through
+ * clearCachedPolicy) or a fetched non-enforcing policy removes it; the sticky
+ * enforcing-org state (enforcing-org-state.ts) keeps lockdown in force after
+ * either until a verified non-enforcing policy is cached.
  */
 export interface EnforcementMarker {
   /** 2 once the cached enforcing policy was signature-verified. */
@@ -352,6 +396,70 @@ function syncEnforcementMarker(entry: CachedPolicyFile, cachePath: string): void
 }
 
 /**
+ * Keeps the sticky enforcing-org state in step with a cache the agent just
+ * wrote. Re-verifies the written file rather than trusting the caller: only a
+ * verified enforcing org policy records the state, and only a verified
+ * non-enforcing policy (observe, personal, no-org) that is not older than the
+ * recorded enforcing one clears it. Unsigned caches change nothing.
+ */
+function syncEnforcingOrgState(cachePath: string, statePath: string | null): void {
+  if (!statePath) return;
+  try {
+    const state = readCachedPolicyState(cachePath);
+    if (!state || state.verification !== "verified") return;
+    const policy = state.entry.policy;
+    if (isEnforcingOrgPolicy(policy)) {
+      writeEnforcingOrgState(statePath, policy, { signedAt: state.signedAt, keyId: state.keyId });
+      return;
+    }
+    const sticky = readEnforcingOrgState(statePath);
+    if (sticky && isNotOlderThanState(sticky, state.signedAt)) {
+      clearEnforcingOrgState(statePath);
+    }
+  } catch {
+    // Never fail a cache write over the sticky state; loads re-check it.
+  }
+}
+
+function stateAsMarker(state: EnforcingOrgState): EnforcementMarker {
+  return {
+    version: 1,
+    org_id: state.org_id,
+    workspace_id: state.workspace_id,
+    ...(state.org_name ? { org_name: state.org_name } : {}),
+    ...(state.org_slug ? { org_slug: state.org_slug } : {}),
+    policy_sha256: "",
+    since: state.since,
+  };
+}
+
+/**
+ * The policy for a linked machine that has not cached an org policy yet:
+ * enforce mode, only HIGH_RISK_RULE_IDS enabled (block), nothing else.
+ */
+export function linkedUnfetchedPolicy(info: {
+  workspaceId?: string | null;
+  orgName?: string;
+  orgSlug?: string;
+} = {}): Policy {
+  const builtin: Record<string, BuiltinRuleOverride> = {};
+  for (const id of HIGH_RISK_RULE_IDS) builtin[id] = { enabled: true, action: "block" };
+  return {
+    version: 1,
+    etag: "linked-unfetched",
+    workspace_id: info.workspaceId ?? null,
+    ...(info.orgName ? { org_name: info.orgName } : {}),
+    ...(info.orgSlug ? { org_slug: info.orgSlug } : {}),
+    updated_at: 0,
+    mode: "enforce",
+    offline: "last_known",
+    builtin,
+    custom: [],
+    allow: { commands: [], paths: [], repos: [] },
+  };
+}
+
+/**
  * The policy used while the org enforces but its cached policy can't be
  * trusted: every built-in Guard rule enabled with action "block", no custom
  * rules and no allow-list, in enforce mode. `agentreel auth` fetches a fresh
@@ -458,6 +566,7 @@ export function readCachedPolicyState(
 export function writeCachedPolicyAtomic(
   entry: CachedPolicyFile,
   cachePath: string = policyPath(),
+  opts: { enforcingStatePath?: string | null } = {},
 ): void {
   const dir = dirname(cachePath);
   mkdirSync(dir, { recursive: true });
@@ -474,6 +583,7 @@ export function writeCachedPolicyAtomic(
     }
     renameSync(tmpPath, cachePath);
     syncEnforcementMarker(entry, cachePath);
+    syncEnforcingOrgState(cachePath, resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath));
   } catch (err) {
     try {
       unlinkSync(tmpPath);
@@ -569,6 +679,34 @@ function readLocalGuardFallback(guardConfigPath: string): Policy | null {
 export interface LoadPolicyOptions {
   cachePath?: string;
   guardConfigPath?: string;
+  /**
+   * Sticky enforcing-org state file. Default: the real location for the real
+   * cache path, disabled (null) for any other cache path.
+   */
+  enforcingStatePath?: string | null;
+  /** Whether an API key is linked. Default: read from config.json. */
+  linked?: boolean;
+  /** Org display fields for the linked_unfetched policy. Default: config.json. */
+  linkedInfo?: { workspaceId?: string | null; orgName?: string; orgSlug?: string };
+}
+
+function readLinkedInfo(): {
+  linked: boolean;
+  info: { workspaceId?: string | null; orgName?: string; orgSlug?: string };
+} {
+  try {
+    const cfg = readConfig();
+    return {
+      linked: typeof cfg.apiKey === "string" && cfg.apiKey.trim().length > 0,
+      info: {
+        workspaceId: cfg.workspaceId ?? null,
+        ...(cfg.orgName ? { orgName: cfg.orgName } : {}),
+        ...(cfg.orgSlug ? { orgSlug: cfg.orgSlug } : {}),
+      },
+    };
+  } catch {
+    return { linked: false, info: {} };
+  }
 }
 
 /**
@@ -584,6 +722,24 @@ export function loadEffectivePolicy(
 
   const state = readCachedPolicyState(cachePath);
   const marker = readEnforcementMarker(cachePath);
+  const statePath = resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath);
+  const sticky = readEnforcingOrgState(statePath);
+  if (marker && !sticky && statePath && typeof marker.verified_key_id === "string") {
+    // Upgrade from a marker-only agent: a marker that recorded a verified
+    // enforcing policy carries "this org enforces" over to the sticky state,
+    // so deleting the marker later cannot drop enforcement. Unverified (v1)
+    // markers do not: the sticky state only ever reflects verified policies.
+    try {
+      const verified = state?.verification === "verified" && isEnforcingOrgPolicy(state.entry.policy);
+      writeEnforcingOrgState(
+        statePath,
+        verified ? state.entry.policy : { ...lockdownPolicy(marker) },
+        verified ? { signedAt: state.signedAt, keyId: state.keyId } : {},
+      );
+    } catch {
+      // Best effort; the next verified fetch writes it.
+    }
+  }
   if (marker) {
     const lockdown = (lockdownReason: LockdownReason): LoadedPolicy => ({
       source: "enforced_lockdown",
@@ -622,6 +778,45 @@ export function loadEffectivePolicy(
       // Best effort; the next policy refresh writes it too.
     }
   }
+  if (!marker && sticky) {
+    // The policy.json.enforced.json marker is gone, but this machine was bound
+    // to an enforcing org: only a verified cache is trusted, and a verified
+    // non-enforcing one only when it is not older than the enforcing one.
+    const lockdown = (lockdownReason: LockdownReason): LoadedPolicy => ({
+      source: "enforced_lockdown",
+      policy: lockdownPolicy(stateAsMarker(sticky)),
+      etag: null,
+      fetchedAt: null,
+      lockdownReason,
+    });
+    if (!state) {
+      return lockdown(existsSync(cachePath) ? "policy_invalid" : "policy_missing");
+    }
+    if (state.verification !== "verified") {
+      return lockdown("policy_unverified");
+    }
+    if (!isEnforcingOrgPolicy(state.entry.policy)) {
+      if (!isNotOlderThanState(sticky, state.signedAt)) {
+        return lockdown("policy_unverified");
+      }
+      clearEnforcingOrgState(statePath);
+    }
+  } else if (
+    !sticky &&
+    statePath &&
+    state?.verification === "verified" &&
+    isEnforcingOrgPolicy(state.entry.policy)
+  ) {
+    // A verified enforcing cache from before the sticky state existed.
+    try {
+      writeEnforcingOrgState(statePath, state.entry.policy, {
+        signedAt: state.signedAt,
+        keyId: state.keyId,
+      });
+    } catch {
+      // Best effort.
+    }
+  }
   // A signed cache that no longer verifies, with no enforcement marker, is
   // treated as no server cache at all.
   if (state && state.verification !== "invalid_signature") {
@@ -638,6 +833,17 @@ export function loadEffectivePolicy(
   }
 
   const fallback = readLocalGuardFallback(guardConfigPath);
+  const linked = opts.linked !== undefined ? { linked: opts.linked, info: opts.linkedInfo ?? {} } : readLinkedInfo();
+  if (linked.linked && !(fallback && fallback.mode === "enforce")) {
+    // Linked, but no usable server policy and nothing recorded that the org
+    // enforces: block the high-risk built-ins until the first fetch.
+    return {
+      source: "linked_unfetched",
+      policy: linkedUnfetchedPolicy(opts.linkedInfo ?? linked.info),
+      etag: null,
+      fetchedAt: null,
+    };
+  }
   if (fallback) {
     return {
       source: "local_fallback",

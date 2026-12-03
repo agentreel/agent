@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import pc from "picocolors";
 import { readConfig, writeConfig } from "../config.js";
-import { policyPath } from "../paths.js";
+import { enforcingOrgStatePath, policyPath } from "../paths.js";
+import { readEnforcingOrgState } from "../policy/enforcing-org-state.js";
 import {
   clearCachedPolicy,
   clearPolicyRejection,
@@ -23,6 +24,15 @@ export async function logoutCommand(opts: LogoutOpts = {}): Promise<void> {
   writeConfig(cfg);
   clearCachedPolicy(opts.cachePath);
   console.log(pc.green("✓") + " Cleared local credentials.");
+  // The sticky enforcing-org state is kept on purpose: logging out must not
+  // switch an org's enforcement off. There is no server-recorded unlink yet,
+  // so only a verified non-enforcing policy (after linking again) clears it.
+  if (readEnforcingOrgState(enforcingOrgStatePath())) {
+    console.log(
+      pc.yellow("!") +
+        " This machine was linked to an org that enforces its policy, so high-risk actions stay blocked (lockdown) until `npx @agentreel/agent auth` fetches a policy that says otherwise.",
+    );
+  }
 }
 
 interface LinkOpts {

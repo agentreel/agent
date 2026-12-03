@@ -12,7 +12,7 @@ import { ensureAgentreelDir, logPath } from "../paths.js";
 import { scrubAny, scrubString } from "../redact/scrubber.js";
 import { readSqlFileReferences } from "./sql-file-refs.js";
 import { takeUnwarnedLegacyEntries } from "./command-allow.js";
-import { isPolicyCacheStale, loadEffectivePolicy } from "./cache.js";
+import { isPolicyCacheStale, loadEffectivePolicy, type LoadedPolicy } from "./cache.js";
 import { matchSelfProtect } from "./self-protect.js";
 import {
   EVAL_TIMEOUT_REASON,
@@ -49,6 +49,13 @@ export {
 export const STALE_FAIL_OPEN_REASON = "policy stale, fail_open";
 export const SELF_PROTECT_REASON = "self_protect";
 export const HOOK_TIMEOUT_TOO_SHORT_REASON = "hook_timeout_too_short";
+
+/** Hard ceiling for the in-hook policy refetch (lockdown and linked_unfetched only). */
+export const POLICY_HOOK_REFETCH_DEADLINE_MS = 2_000;
+export const POLICY_LOCKDOWN_NOTE = "org policy cache missing or invalid; refetching";
+export const POLICY_LOCKDOWN_UNLINKED_NOTE =
+  "org policy cache missing or invalid; run `npx @agentreel/agent auth` to refetch it";
+export const POLICY_UNFETCHED_NOTE = "org policy not fetched on this machine yet; refetching";
 
 export function formatHookTimeoutTooShortMessage(ruleName: string): string {
   return `Admin approval for ${ruleName} needs a longer hook timeout than is installed. Run \`npx @agentreel/agent init\` to update hook timeouts.`;
@@ -120,6 +127,10 @@ export interface PreExecDeps {
   minPollDelayMs?: number;
   retryDelayMs?: number;
   postRetries?: number;
+  /** Sticky enforcing-org state file; see enforcing-org-state.ts. */
+  enforcingStatePath?: string | null;
+  /** In-hook policy refetch deadline (ms), clamped to POLICY_HOOK_REFETCH_DEADLINE_MS. */
+  policyRefetchDeadlineMs?: number;
 }
 
 const LEGACY_ENTRY_LOG_MAX = 5;
@@ -229,15 +240,18 @@ export function formatFailClosedMessage(
  * fail closed on its own internal errors. Never throws.
  */
 export function enforcementExpected(
-  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath"> = {},
+  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath" | "enforcingStatePath" | "config"> = {},
 ): { expected: boolean; policy: Policy | null } {
   try {
-    const loaded = loadEffectivePolicy({
-      cachePath: deps.cachePath,
-      guardConfigPath: deps.guardConfigPath,
-    });
+    const loaded = loadForPreExec(deps);
     const policy = loaded.policy;
-    const expected = !!policy && !isNoOrgPolicy(policy) && policy.mode === "enforce";
+    // linked_unfetched only blocks high-risk rules; it never makes every
+    // malformed input or internal error a deny.
+    const expected =
+      !!policy &&
+      !isNoOrgPolicy(policy) &&
+      policy.mode === "enforce" &&
+      loaded.source !== "linked_unfetched";
     return { expected, policy };
   } catch {
     return { expected: false, policy: null };
@@ -415,6 +429,98 @@ function formatApprovalDenyMessage(
   return `Blocked by ${org} policy: ${ruleName} (${detail}). Ask an admin or see ${url}`;
 }
 
+function isDenyAction(action: PolicyDecisionAction): boolean {
+  return action === "block" || action === "require_approval";
+}
+
+function isRefetchSource(loaded: LoadedPolicy): boolean {
+  return loaded.source === "enforced_lockdown" || loaded.source === "linked_unfetched";
+}
+
+function loadForPreExec(deps: PreExecDeps): LoadedPolicy {
+  return loadEffectivePolicy({
+    cachePath: deps.cachePath,
+    guardConfigPath: deps.guardConfigPath,
+    ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+    ...(deps.config
+      ? {
+          linked: typeof deps.config.apiKey === "string" && deps.config.apiKey.trim().length > 0,
+          linkedInfo: {
+            workspaceId: deps.config.workspaceId ?? null,
+            ...(deps.config.orgName ? { orgName: deps.config.orgName } : {}),
+            ...(deps.config.orgSlug ? { orgSlug: deps.config.orgSlug } : {}),
+          },
+        }
+      : {}),
+  });
+}
+
+/**
+ * One policy fetch from inside a hook, with a hard deadline of at most
+ * POLICY_HOOK_REFETCH_DEADLINE_MS: the fetch is aborted at the deadline and
+ * the race returns even if the transport ignores the abort. True only when a
+ * policy was fetched and cached (fetchPolicy verifies before it caches).
+ */
+export async function boundedPolicyRefetch(
+  config: AgentConfig,
+  deps: Pick<PreExecDeps, "cachePath" | "enforcingStatePath" | "fetchImpl" | "policyRefetchDeadlineMs">,
+  log: (message: string) => void,
+): Promise<boolean> {
+  const requested = deps.policyRefetchDeadlineMs ?? POLICY_HOOK_REFETCH_DEADLINE_MS;
+  const deadlineMs = Math.max(
+    0,
+    Math.min(POLICY_HOOK_REFETCH_DEADLINE_MS, Number.isFinite(requested) ? requested : 0),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), deadlineMs);
+  });
+  try {
+    const { fetchPolicy } = await import("./fetch.js");
+    const res = await Promise.race([
+      fetchPolicy({
+        config,
+        ...(deps.cachePath ? { cachePath: deps.cachePath } : {}),
+        ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+        timeoutMs: deadlineMs,
+        ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
+        log,
+      }),
+      timeout,
+    ]);
+    if (res === "timeout") {
+      log(`in-hook policy refetch hit its ${deadlineMs}ms deadline; staying fail-closed`);
+      return false;
+    }
+    if (res.status === "updated" || res.status === "not_modified") return true;
+    log(`in-hook policy refetch did not install a policy (${res.status}); staying fail-closed`);
+    return false;
+  } catch (err) {
+    log(`in-hook policy refetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function buildEvalInput(req: PreExecRequest): PolicyEvalInput {
+  const evalInput: PolicyEvalInput = {
+    tool: req.tool,
+    toolName: req.toolName,
+    command: req.command,
+    file_path: req.file_path,
+    url: req.url,
+    mcp_tool: req.mcp_tool,
+    toolInput: req.toolInput,
+    repo: req.repo,
+    branch: req.branch,
+    member: req.member,
+  };
+  const referencedSql = readSqlFileReferences(req.command, req.cwd);
+  if (referencedSql !== undefined) evalInput.referencedSqlContent = referencedSql;
+  return evalInput;
+}
+
 /**
  * Evaluates cached policy for a pre-execution tool call, handles offline modes,
  * optionally runs the remote approval flow only for require_approval, records
@@ -435,11 +541,51 @@ export async function enforcePreExec(
   let enforcingPolicy: Policy | null = null;
 
   try {
-    const loaded = loadEffectivePolicy({
-      cachePath: deps.cachePath,
-      guardConfigPath: deps.guardConfigPath,
-    });
-    if (loaded.policy && !isNoOrgPolicy(loaded.policy) && loaded.policy.mode === "enforce") {
+    let loaded = loadForPreExec(deps);
+    // Fail closed while the cache can't be trusted (enforced_lockdown) or was
+    // never fetched on a linked machine (linked_unfetched). When the action
+    // would be denied, try one bounded refetch and use the fresh policy if it
+    // verifies; benign actions never wait on the network.
+    let refetchNote: string | undefined;
+    if (isRefetchSource(loaded) && loaded.policy) {
+      const probePolicy = loaded.policy;
+      const wouldDeny =
+        (loaded.source === "enforced_lockdown" &&
+          matchSelfProtect({
+            toolName: req.toolName,
+            command: req.command,
+            file_path: req.file_path,
+            toolInput: req.toolInput,
+          }) !== null) ||
+        isDenyAction(
+          evaluateFn(buildEvalInput(req), probePolicy, RULES, {
+            deadlineMs: deps.evalDeadlineMs ?? POLICY_EVAL_DEADLINE_MS,
+            ...(deps.evalNowMs ? { nowMs: deps.evalNowMs } : {}),
+          }).action,
+        );
+      if (wouldDeny) {
+        const cfg = deps.config ?? readConfig();
+        const linked = typeof cfg.apiKey === "string" && cfg.apiKey.trim().length > 0;
+        if (linked && (await boundedPolicyRefetch(cfg, deps, log))) {
+          const fresh = loadForPreExec(deps);
+          if (!isRefetchSource(fresh)) loaded = fresh;
+        }
+        if (isRefetchSource(loaded)) {
+          refetchNote =
+            loaded.source === "linked_unfetched"
+              ? POLICY_UNFETCHED_NOTE
+              : linked
+                ? POLICY_LOCKDOWN_NOTE
+                : POLICY_LOCKDOWN_UNLINKED_NOTE;
+        }
+      }
+    }
+    if (
+      loaded.policy &&
+      !isNoOrgPolicy(loaded.policy) &&
+      loaded.policy.mode === "enforce" &&
+      loaded.source !== "linked_unfetched"
+    ) {
       enforcingPolicy = loaded.policy;
     }
 
@@ -454,7 +600,8 @@ export async function enforcePreExec(
 
     // Self-protection: under an enforcing org policy the agent may not turn
     // AgentReel off (hook and policy files, uninstall, disableAllHooks, env).
-    if (loaded.policy.mode === "enforce") {
+    // Not for linked_unfetched: that state only blocks the high-risk rules.
+    if (loaded.policy.mode === "enforce" && loaded.source !== "linked_unfetched") {
       const self = matchSelfProtect({
         toolName: req.toolName,
         command: req.command,
@@ -491,26 +638,17 @@ export async function enforcePreExec(
           enforced: true,
           downgraded: false,
           reason: SELF_PROTECT_REASON,
-          message: formatBlockMessage(`self-protection, ${self.name}`, loaded.policy, cfg),
+          message: formatBlockMessage(
+            `self-protection, ${self.name}${refetchNote ? ` (${refetchNote})` : ""}`,
+            loaded.policy,
+            cfg,
+          ),
           decision: record,
         };
       }
     }
 
-    const evalInput: PolicyEvalInput = {
-      tool: req.tool,
-      toolName: req.toolName,
-      command: req.command,
-      file_path: req.file_path,
-      url: req.url,
-      mcp_tool: req.mcp_tool,
-      toolInput: req.toolInput,
-      repo: req.repo,
-      branch: req.branch,
-      member: req.member,
-    };
-    const referencedSql = readSqlFileReferences(req.command, req.cwd);
-    if (referencedSql !== undefined) evalInput.referencedSqlContent = referencedSql;
+    const evalInput = buildEvalInput(req);
 
     const evalResult = evaluateFn(evalInput, loaded.policy, RULES, {
       deadlineMs: deps.evalDeadlineMs ?? POLICY_EVAL_DEADLINE_MS,
@@ -709,7 +847,11 @@ export async function enforcePreExec(
           ? formatEvalTimeoutBlockMessage(loaded.policy, cfg)
           : isInputTooLongFailClosed
             ? formatInputTooLongBlockMessage(primaryRuleName, loaded.policy, cfg)
-            : formatBlockMessage(primaryRuleName, loaded.policy, cfg);
+            : formatBlockMessage(
+                refetchNote ? `${primaryRuleName} (${refetchNote})` : primaryRuleName,
+                loaded.policy,
+                cfg,
+              );
       const reason = isInvalidRuleFailClosed
         ? INVALID_RULE_REASON
         : isTimeoutFailClosed

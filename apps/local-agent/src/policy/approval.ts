@@ -70,15 +70,44 @@ interface ApprovalPostResponse {
   status?: string;
   poll_after_ms?: number;
   expires_at?: string | number;
-  decided_by?: string;
+  /** A string from older servers, an ActorSummary object ({ user_id, name }) from current ones. */
+  decided_by?: unknown;
   reason?: string;
 }
 
 interface ApprovalPollResponse {
   status?: string;
   expires_at?: string | number;
-  decided_by?: string;
+  decided_by?: unknown;
   reason?: string;
+}
+
+const MAX_DECIDED_BY_CHARS = 120;
+
+/**
+ * Renders the approver for messages and decision records. The server sends
+ * an ActorSummary ({ user_id, name }) or, from older servers, a plain string.
+ * Prefers a display name, then an email, then an id; anything else (or an
+ * empty object) yields undefined so callers fall back to "admin".
+ */
+export function formatDecidedBy(value: unknown): string | undefined {
+  const clean = (v: unknown): string | undefined => {
+    if (typeof v !== "string") return undefined;
+    // eslint-disable-next-line no-control-regex
+    const t = v.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+    if (!t) return undefined;
+    return t.length > MAX_DECIDED_BY_CHARS ? `${t.slice(0, MAX_DECIDED_BY_CHARS - 3)}...` : t;
+  };
+  if (typeof value === "string") return clean(value);
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const o = value as Record<string, unknown>;
+  return (
+    clean(o.name) ??
+    clean(o.display_name) ??
+    clean(o.email) ??
+    clean(o.user_id) ??
+    clean(o.id)
+  );
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -373,7 +402,7 @@ export async function requestRemoteApproval(
     postData.status,
     params.decisionId,
     approvalId,
-    postData.decided_by,
+    formatDecidedBy(postData.decided_by),
     postData.reason,
   );
   if (immediate) return immediate;
@@ -450,7 +479,7 @@ export async function requestRemoteApproval(
       pollData.status,
       params.decisionId,
       approvalId,
-      pollData.decided_by,
+      formatDecidedBy(pollData.decided_by),
       pollData.reason,
     );
     if (resolved) return resolved;
