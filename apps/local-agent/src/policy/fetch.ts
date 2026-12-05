@@ -12,6 +12,7 @@ import {
   writeCachedPolicyAtomic,
   writePolicyRejectionAtomic,
 } from "./cache.js";
+import { readEnforcingOrgState, resolveEnforcingOrgStatePath } from "./enforcing-org-state.js";
 import { trustedPolicyKeys } from "./pinned-keys.js";
 import { normalizeEtagToken, verifyPolicySignature } from "./signature.js";
 import {
@@ -62,6 +63,8 @@ export interface FetchPolicyOptions {
   now?: () => number;
   fetchImpl?: typeof fetch;
   log?: (message: string) => void;
+  /** Sticky enforcing-org state file (see enforcing-org-state.ts). */
+  enforcingStatePath?: string | null;
 }
 
 function defaultLog(message: string): void {
@@ -101,7 +104,9 @@ export async function fetchPolicy(
     // A signed cache that no longer verifies is not a usable cache.
     const cached = state && state.verification !== "invalid_signature" ? state.entry : null;
     const cachedVerified = state?.verification === "verified";
-    const marker = readEnforcementMarker(cachePath);
+    const statePath = resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath);
+    const marker = readEnforcementMarker(cachePath) ?? readEnforcingOrgState(statePath);
+    const writeOpts = { enforcingStatePath: statePath };
     // Do not send ?repo= until the policy cache is per-repo; a single global
     // cache cannot safely mix repo-scoped responses across working directories.
     const url = `${cfg.apiBaseUrl.replace(/\/$/, "")}/api/v1/policy`;
@@ -176,6 +181,7 @@ export async function fetchPolicy(
           ...(cached.verified_at !== undefined ? { verified_at: cached.verified_at } : {}),
         },
         cachePath,
+        writeOpts,
       );
       clearTransientPolicyRejection(cachePath);
       return {
@@ -409,6 +415,7 @@ export async function fetchPolicy(
           ...(signed ? { signed, verified_at: fetchedAt } : {}),
         },
         cachePath,
+        writeOpts,
       );
       clearTransientPolicyRejection(cachePath);
       return {

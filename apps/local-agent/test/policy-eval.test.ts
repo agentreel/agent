@@ -1140,6 +1140,16 @@ describe("transitive hook import graph network isolation", () => {
   const srcRoot = resolve(here, "..", "src");
   const APPROVAL_CLIENT_REL = "policy/approval.ts";
   const ENFORCE_REL = "policy/enforce.ts";
+  const POLICY_FETCH_REL = "policy/fetch.ts";
+  const HOOK_ENTRYPOINTS = [
+    "hooks/handler.ts",
+    "cursor/hook-runner.ts",
+    "cursor/hook-normalize.ts",
+  ] as const;
+  const ALLOWED_FETCH_PATHS: Record<string, string[]> = {
+    [POLICY_FETCH_REL]: ["/api/v1/policy"],
+    [APPROVAL_CLIENT_REL]: ["/api/v1/approvals"],
+  };
 
   interface ImportEdge {
     from: string;
@@ -1264,16 +1274,15 @@ describe("transitive hook import graph network isolation", () => {
     return { edges, referencesFetch };
   }
 
-  it("walks the full transitive import graph from hooks/handler.ts, cursor/hook-runner.ts, and cursor/hook-normalize.ts", () => {
-    const entrypoints = [
-      "hooks/handler.ts",
-      "cursor/hook-runner.ts",
-      "cursor/hook-normalize.ts",
-    ];
+  function walkHookGraph(): {
+    visited: Set<string>;
+    allEdges: ImportEdge[];
+    filesReferencingFetch: string[];
+  } {
     const visited = new Set<string>();
     const allEdges: ImportEdge[] = [];
     const filesReferencingFetch: string[] = [];
-    const queue = [...entrypoints];
+    const queue = [...HOOK_ENTRYPOINTS];
 
     while (queue.length > 0) {
       const current = queue.shift()!;
@@ -1292,6 +1301,24 @@ describe("transitive hook import graph network isolation", () => {
       }
     }
 
+    return { visited, allEdges, filesReferencingFetch };
+  }
+
+  function apiV1PathsIn(relPath: string): string[] {
+    const text = readFileSync(join(srcRoot, relPath), "utf8");
+    const paths = new Set<string>();
+    for (const m of text.matchAll(/\/api\/v1\/[A-Za-z0-9_/{}$?-]*/g)) {
+      const raw = m[0];
+      // Collapse `/api/v1/approvals/${id}` (or `?wait=`) to the collection path.
+      const collection = raw.replace(/\/api\/v1\/approvals.*/, "/api/v1/approvals");
+      paths.add(collection);
+    }
+    return [...paths].sort();
+  }
+
+  it("walks the full transitive import graph from hooks/handler.ts, cursor/hook-runner.ts, and cursor/hook-normalize.ts", () => {
+    const { visited, allEdges, filesReferencingFetch } = walkHookGraph();
+
     // Sanity check: confirm the walker traversed the real hook and policy modules
     expect(visited.has("hooks/handler.ts")).toBe(true);
     expect(visited.has("cursor/hook-runner.ts")).toBe(true);
@@ -1302,8 +1329,18 @@ describe("transitive hook import graph network isolation", () => {
     expect(visited.has("policy/regex.ts")).toBe(true);
     expect(visited.has(ENFORCE_REL)).toBe(true);
 
-    // policy/fetch.ts must never be reachable from any hook
-    expect(visited.has("policy/fetch.ts")).toBe(false);
+    // policy/fetch.ts is reachable from a hook only through the documented
+    // dynamic import in enforce.ts (boundedPolicyRefetch, used only while the
+    // cache is in lockdown or was never fetched, with a 2s hard deadline).
+    const fetchEdges = allEdges.filter((e) => e.resolvedRel === POLICY_FETCH_REL);
+    expect(fetchEdges).toEqual([
+      {
+        from: ENFORCE_REL,
+        specifier: "./fetch.js",
+        resolvedRel: POLICY_FETCH_REL,
+        dynamic: true,
+      },
+    ]);
 
     // No reachable module may import http, https, or net (node:* or bare)
     const forbiddenBuiltins = new Set([
@@ -1318,8 +1355,8 @@ describe("transitive hook import graph network isolation", () => {
       expect(forbiddenBuiltins.has(edge.specifier)).toBe(false);
     }
 
-    // Only the approval client may reference fetch
-    expect(filesReferencingFetch).toEqual([APPROVAL_CLIENT_REL]);
+    // Only the approval client and the policy fetch client may reference fetch
+    expect([...filesReferencingFetch].sort()).toEqual([APPROVAL_CLIENT_REL, POLICY_FETCH_REL].sort());
 
     // Documented single allowed edge into the approval client:
     // policy/enforce.ts dynamically imports ./approval.js solely on the require_approval branch.
@@ -1334,6 +1371,61 @@ describe("transitive hook import graph network isolation", () => {
         dynamic: true,
       },
     ]);
+  });
+
+  it("the only hook fetch path for policy is GET {apiBaseUrl}/api/v1/policy; any other hook URL or endpoint fails", async () => {
+    const { visited, filesReferencingFetch } = walkHookGraph();
+    const { POLICY_HOOK_REFETCH_DEADLINE_MS } = await import("../src/policy/enforce.js");
+    expect(POLICY_HOOK_REFETCH_DEADLINE_MS).toBeLessThanOrEqual(2000);
+    expect(visited.has(POLICY_FETCH_REL)).toBe(true);
+
+    const fetchSrc = readFileSync(join(srcRoot, POLICY_FETCH_REL), "utf8");
+    expect([...fetchSrc.matchAll(/fetchImpl\s*\(/g)]).toHaveLength(1);
+    expect(fetchSrc).toMatch(
+      /const url = `\$\{cfg\.apiBaseUrl\.replace\(\/\\\/\$\/, ""\)\}\/api\/v1\/policy`;/,
+    );
+    expect(fetchSrc).toMatch(/method:\s*"GET"/);
+
+    for (const rel of filesReferencingFetch) {
+      const allowed = ALLOWED_FETCH_PATHS[rel];
+      expect(allowed, `${rel} is not an allowed hook fetch client`).toBeDefined();
+      expect(apiV1PathsIn(rel)).toEqual(allowed);
+    }
+    for (const rel of visited) {
+      if (rel in ALLOWED_FETCH_PATHS) continue;
+      expect(apiV1PathsIn(rel), `${rel} must not mention a /api/v1/ path`).toEqual([]);
+    }
+  });
+
+  it("the refetch is bounded to 2s or less and runs only when the action would be denied", () => {
+    const src = readFileSync(join(srcRoot, ENFORCE_REL), "utf8");
+    expect(src).toMatch(/export const POLICY_HOOK_REFETCH_DEADLINE_MS = 2_000/);
+    expect(src).toMatch(/Math\.min\(\s*POLICY_HOOK_REFETCH_DEADLINE_MS/);
+    expect(src).toMatch(/timeoutMs:\s*deadlineMs/);
+
+    const def = src.indexOf("export async function boundedPolicyRefetch");
+    const call = src.indexOf("await boundedPolicyRefetch(");
+    expect(def).toBeGreaterThan(-1);
+    expect(call).toBeGreaterThan(def);
+    expect(src.indexOf("await boundedPolicyRefetch(", call + 1)).toBe(-1);
+    const guard = src.lastIndexOf("if (wouldDeny)", call);
+    expect(guard).toBeGreaterThan(def);
+    expect(src.slice(src.lastIndexOf("const wouldDeny", call), call)).toMatch(
+      /isDenyAction\(/,
+    );
+  });
+
+  it("a 200 policy body is signature-verified before it is cached or used", () => {
+    const src = readFileSync(join(srcRoot, POLICY_FETCH_REL), "utf8");
+    const status200 = src.indexOf("if (res.status === 200)");
+    const verify = src.indexOf("verifyPolicySignature(body, keys)", status200);
+    const write = src.indexOf("writeCachedPolicyAtomic(", verify);
+    expect(status200).toBeGreaterThan(-1);
+    expect(verify).toBeGreaterThan(status200);
+    expect(write).toBeGreaterThan(verify);
+    const between = src.slice(verify, write);
+    expect(between).toMatch(/if\s*\(\s*!sig\.ok\s*\)/);
+    expect(between).toMatch(/policy\.mode === "observe"/);
   });
 });
 

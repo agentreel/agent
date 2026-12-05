@@ -18,6 +18,14 @@ export const logPath = (): string => join(agentreelDir(), "agent.log");
 export const daemonPidPath = (): string => join(agentreelDir(), "daemon.pid");
 export const daemonLogPath = (): string => join(agentreelDir(), "daemon.log");
 
+/**
+ * Sticky "this machine was bound to an enforcing org" state. Deliberately
+ * outside ~/.agentreel so that deleting the policy cache, its sidecars, the
+ * whole ~/.agentreel directory, or running `logout` does not remove it.
+ */
+export const enforcingOrgStatePath = (): string =>
+  join(homeDir(), ".local", "state", "agentreel", "enforcing-org.json");
+
 export const claudeDir = (): string => join(homeDir(), ".claude");
 export const claudeSettingsPath = (): string => join(claudeDir(), "settings.json");
 

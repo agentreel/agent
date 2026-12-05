@@ -29,6 +29,8 @@ function formatSourceLabel(source: PolicySource): string {
       return "none";
     case "enforced_lockdown":
       return "lockdown (org enforces, cached policy missing, invalid, edited or unverified)";
+    case "linked_unfetched":
+      return "linked, org policy not fetched yet (high-risk built-in rules block)";
   }
 }
 

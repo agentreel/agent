@@ -65,6 +65,8 @@ const PROTECTED_FRAGMENTS = [
   ".claude/settings.json",
   ".claude/settings.local.json",
   ".cursor/hooks.json",
+  // Sticky enforcing-org state (paths.ts enforcingOrgStatePath).
+  ".local/state/agentreel",
   "/etc/claude-code/",
   "/etc/cursor/",
   "/library/application support/claudecode/",
