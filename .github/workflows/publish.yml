@@ -7,7 +7,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,6 +20,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    environment: npm-publish
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,12 +65,30 @@ jobs:
             exit 1
           fi
 
-      - name: Check commit is on main
+      - name: Check tagged commit is an ancestor of origin/main
         run: |
-          git fetch origin main
-          if ! git merge-base --is-ancestor HEAD origin/main; then
-            echo "Commit is not on main" >&2
+          set -euo pipefail
+          git fetch --no-tags --prune origin +refs/heads/main:refs/remotes/origin/main
+          if ! git rev-parse --verify origin/main >/dev/null 2>&1; then
+            echo "origin/main is missing after fetch" >&2
             exit 1
+          fi
+          head_short="$(git rev-parse --short HEAD)"
+          main_short="$(git rev-parse --short origin/main)"
+          echo "HEAD ${head_short}"
+          echo "origin/main ${main_short}"
+          rc=0
+          git merge-base --is-ancestor HEAD origin/main || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            echo "Tagged commit ${head_short} is an ancestor of origin/main ${main_short}"
+          elif [ "${rc}" -eq 1 ]; then
+            echo "Tagged commit ${head_short} is not an ancestor of origin/main ${main_short}" >&2
+            git log -1 --oneline HEAD
+            git log -1 --oneline origin/main
+            exit 1
+          else
+            echo "git merge-base --is-ancestor failed with exit ${rc} (HEAD ${head_short}, origin/main ${main_short})" >&2
+            exit "${rc}"
           fi
 
       - name: Install
