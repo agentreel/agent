@@ -89,7 +89,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `better-sqlite3` stays on `^12.11.1`. That is what pulls in the deprecated `prebuild-install@7.1.3` install helper. `better-sqlite3@13` and `node:sqlite` both require Node 22+, and this package still supports Node 20 (engines and CI). The deprecation is not a vulnerability. A Node 22+ migration can drop the native addon later.
 
-## 0.2.7 - TBD
+## 0.2.7 - 2026-12-04
 
 ### Changed
 - Govern now fails safe when an enforcing organization's policy is missing on a machine, for example after signing out. Previously, actions could be allowed in that case. The machine now stays locked down until a newer signed policy arrives. When a locked-down machine checks for a fresh policy, the check adds at most 2 seconds to that action. Everyday actions are not delayed.
