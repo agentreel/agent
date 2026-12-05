@@ -89,6 +89,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `better-sqlite3` stays on `^12.11.1`. That is what pulls in the deprecated `prebuild-install@7.1.3` install helper. `better-sqlite3@13` and `node:sqlite` both require Node 22+, and this package still supports Node 20 (engines and CI). The deprecation is not a vulnerability. A Node 22+ migration can drop the native addon later.
 
+## 0.2.7 - TBD
+
+### Changed
+- Govern now fails safe when an enforcing organization's policy is missing on a machine, for example after signing out. Previously, actions could be allowed in that case. The machine now stays locked down until a newer signed policy arrives. When a locked-down machine checks for a fresh policy, the check adds at most 2 seconds to that action. Everyday actions are not delayed.
+- Machines linked to an organization that have not received a policy yet now block only high-risk actions until the first policy arrives. Machines that are not linked to an organization work exactly as before.
+- Guard findings now have stable IDs and timestamps and are counted per session. Each session keeps up to 200 findings. Findings are never sent to a remote server over an unencrypted connection.
+
+### Fixed
+- Approvals now show who made the decision, by name or email, instead of a broken label.
+
+### Correction
+- The 0.2.6 notes said organization policies run in observe mode only. That is no longer the case: an org admin can turn on Enforce (beta) on any plan to block risky actions before they run. What blocks depends on your plan; see Rules and policy.
+
 ## 0.2.6
 
 ### Action required
