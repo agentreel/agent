@@ -40,13 +40,15 @@ import {
   coerceCommand,
   cursorCwd,
   cursorHookResponse,
-  cursorSessionId,
+  cursorConversationId,
   isCursorPreExecHook,
   normalizeCursorHook,
   parseMaybeJson,
   type CursorHookInput,
   type CursorPermissionDecision,
+  type CursorSessionContext,
 } from "./hook-normalize.js";
+import { cursorCliSessionId, detectCursorCli, type CliSessionDeps } from "./cli-session.js";
 
 export { CURSOR_HOOK_SUBCOMMAND };
 
@@ -76,9 +78,41 @@ export function isCursorPayload(input: unknown): boolean {
   return !!input && typeof input === "object" && typeof (input as { cursor_version?: unknown }).cursor_version === "string";
 }
 
+/**
+ * Session id and surface for one hook call. A conversation id from Cursor
+ * wins. With none (the CLI can send ""), a hook spawned by the Cursor Agent
+ * CLI gets the per-process UUID from cli-session.ts. Call once per hook:
+ * on sessionStart it mints a new id.
+ */
+export function resolveCursorSession(
+  eventArg: string | undefined,
+  input: CursorHookInput,
+  deps: CliSessionDeps = {},
+): CursorSessionContext {
+  const hook = canonicalHookName(input.hook_event_name) ?? canonicalHookName(eventArg);
+  let cli = null;
+  try {
+    cli = detectCursorCli(deps);
+  } catch (err) {
+    logError(err);
+  }
+  const conv = cursorConversationId(input);
+  if (conv) return { sessionId: `cursor-${conv}`, ...(cli ? { surface: "cli" as const } : {}) };
+  if (cli) {
+    const s = cursorCliSessionId(hook, cli, deps);
+    if (s) return s;
+  }
+  return { sessionId: "cursor-unknown" };
+}
+
 /** Store one Cursor hook event. Pure of stdin/stdout so tests can drive it. */
-export function recordCursorHook(eventArg: string | undefined, input: CursorHookInput, now = Date.now()): string | null {
-  const n = normalizeCursorHook(eventArg, input, now);
+export function recordCursorHook(
+  eventArg: string | undefined,
+  input: CursorHookInput,
+  now = Date.now(),
+  session: CursorSessionContext = resolveCursorSession(eventArg, input),
+): string | null {
+  const n = normalizeCursorHook(eventArg, input, now, process.env, session);
   if (!n) return null;
   upsertSession({
     id: n.sessionId,
@@ -273,7 +307,8 @@ export async function handleCursorHookInput(
   const hook = canonicalHookName(input.hook_event_name) ?? canonicalHookName(eventArg);
   const ts = deps.now ? deps.now() : Date.now();
   const capturePaused = isCapturePaused(deps.config ?? readConfig());
-  const sessionId = cursorSessionId(input);
+  const session = resolveCursorSession(eventArg, input);
+  const sessionId = session.sessionId;
 
   let decision: CursorPermissionDecision | undefined;
   let outcome: PreExecOutcome | undefined;
@@ -308,7 +343,7 @@ export async function handleCursorHookInput(
   // enforcePreExec ran, which let blocked commands through.
   if (!capturePaused) {
     try {
-      recordCursorHook(eventArg, input, ts);
+      recordCursorHook(eventArg, input, ts, session);
     } catch (err) {
       logError(err);
     }
