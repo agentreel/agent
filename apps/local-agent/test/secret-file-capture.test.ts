@@ -135,7 +135,7 @@ describe("Cursor history watcher", () => {
     });
     await new Promise<void>((r) => watcher.on("ready", () => r()));
 
-    const folder = (name: string, file: string, before: string, after: string): string => {
+    const folder = (name: string, file: string, before: string): string => {
       const dir = join(history, name);
       mkdirSync(dir);
       writeFileSync(
@@ -145,9 +145,9 @@ describe("Cursor history watcher", () => {
       writeFileSync(join(dir, "a.txt"), before);
       return dir;
     };
-    const envDir = folder("h-env", ".env", "ADMIN_PASS=old\n", `ADMIN_PASS=${VALUE}\n`);
-    const linkDir = folder("h-link", "notes.txt", "x\n", `ADMIN_PASS=${VALUE}\n`);
-    const tsDir = folder("h-ts", "app.ts", "export const x = 1;\n", "export const x = 2;\n");
+    const envDir = folder("h-env", ".env", "ADMIN_PASS=old\n");
+    const linkDir = folder("h-link", "notes.txt", "x\n");
+    const tsDir = folder("h-ts", "app.ts", "export const x = 1;\n");
     await new Promise((r) => setTimeout(r, 400));
     reads.length = 0;
     seen.length = 0;

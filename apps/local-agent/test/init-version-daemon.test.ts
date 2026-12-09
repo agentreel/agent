@@ -35,7 +35,8 @@ afterEach(() => {
 });
 afterAll(() => db.closeDb());
 
-const text = (): string => out.join("\n").replace(/\x1b\[[0-9;]*m/g, "");
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+const text = (): string => out.join("\n").replace(ANSI, "");
 
 describe("compareSemver", () => {
   it("orders releases and prereleases", () => {
@@ -195,7 +196,7 @@ describe("agentreel init", () => {
 
 describe("agentreel status", () => {
   it("shows the version and a loud upgrade note", async () => {
-    expect(versionStatusLine("0.2.7", { kind: "outdated", current: "0.2.7", latest: "0.2.8" }).replace(/\x1b\[[0-9;]*m/g, "")).toContain(
+    expect(versionStatusLine("0.2.7", { kind: "outdated", current: "0.2.7", latest: "0.2.8" }).replace(ANSI, "")).toContain(
       "0.2.7, older than latest 0.2.8",
     );
     await statusCommand({ version: "0.2.7", checkForUpdate: outdated });
