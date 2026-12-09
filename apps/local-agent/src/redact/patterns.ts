@@ -180,6 +180,15 @@ export const PATTERNS: RedactionRule[] = [
     replacement: "[REDACTED:google-api-key]",
   },
 
+  // AgentReel keys: personal API keys (ar_live_, base64url body) and org
+  // ingest tokens (ar_org_, base62). ar_test_ is not issued today; it is
+  // matched too so a future test-mode key is never uploaded in the clear.
+  {
+    name: "agentreel-key",
+    re: /\bar_(?:live|test|org)_[A-Za-z0-9_-]{16,}/g,
+    replacement: "[REDACTED:agentreel-key]",
+  },
+
   // npm tokens
   {
     name: "npm-token",
