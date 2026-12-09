@@ -49,6 +49,7 @@ import {
   type CursorSessionContext,
 } from "./hook-normalize.js";
 import { cursorCliSessionId, detectCursorCli, type CliSessionDeps } from "./cli-session.js";
+import { ingestCursorTranscriptPrompts } from "./transcript-fallback.js";
 
 export { CURSOR_HOOK_SUBCOMMAND };
 
@@ -144,6 +145,15 @@ export function recordCursorHook(
     payload,
   };
   insertEvent(event);
+  // CLI turns end without prompts: optionally fill them from the transcript.
+  if (session.surface === "cli" && (n.turnEnd || n.sessionEnd)) {
+    ingestCursorTranscriptPrompts({
+      sessionId: n.sessionId,
+      cwd: n.cwd,
+      transcriptPath: input.transcript_path,
+      cfg: readConfig(),
+    });
+  }
   return n.sessionId;
 }
 

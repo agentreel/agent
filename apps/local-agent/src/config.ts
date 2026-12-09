@@ -41,6 +41,12 @@ export interface AgentConfig {
    * self-hosted server. Ignored when apiBaseUrl is the production host.
    */
   policyPublicKeys?: Record<string, string>;
+  /**
+   * Read Cursor Agent CLI prompts from its transcript when the CLI's hooks
+   * sent none. Off by default (format not verified live).
+   * AGENTREEL_CURSOR_TRANSCRIPT=0|1 overrides.
+   */
+  cursorTranscriptFallback?: boolean;
   schemaVersion: 1;
 }
 

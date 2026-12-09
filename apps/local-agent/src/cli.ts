@@ -143,7 +143,7 @@ program
 
 program
   .command("config [key] [value]")
-  .description("show or change settings: hostname <plain|hash|omit>, attribution <on|off>")
+  .description("show or change settings: hostname <plain|hash|omit>, attribution <on|off>, cursor-transcript <on|off>")
   .action((key?: string, value?: string) => {
     configCommand(key, value);
   });
