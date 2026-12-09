@@ -12,6 +12,8 @@ import { isCaptureDisabledByEnv, readConfig } from "../config.js";
 import { policyStatusLines } from "../policy/signature-status.js";
 import { nativeCursorHooksInstalled } from "../cursor/hook-runner.js";
 import { resolveHostnameMode } from "../attribution.js";
+import { checkForUpdate, UPGRADE_COMMAND, type UpdateStatus } from "../update-check.js";
+import { VERSION } from "../version.js";
 import { describeHeartbeatReason, heartbeatDecision, heartbeatHealth } from "../heartbeat/heartbeat.js";
 import { countUnreportedGaps, getWatcherTotals, watcherHealth } from "../watcher/transcript.js";
 import {
@@ -54,9 +56,29 @@ function daemonStatus(): { running: boolean; pid: number | null } {
   }
 }
 
-export async function statusCommand(): Promise<void> {
+export interface StatusDeps {
+  checkForUpdate?: (current: string) => Promise<UpdateStatus>;
+  version?: string;
+}
+
+/** The `version:` line for status, with a loud note when npm has a newer release. */
+export function versionStatusLine(version: string, status: UpdateStatus): string {
+  if (status.kind === "outdated") {
+    return "  version:       " + pc.yellow(pc.bold(`${version}, older than latest ${status.latest}`)) + pc.dim(`  (${UPGRADE_COMMAND}, then agentreel init)`);
+  }
+  if (status.kind === "current") return "  version:       " + version + pc.dim(" (latest)");
+  if (status.kind === "unknown") return "  version:       " + version + pc.dim(` (could not check npm: ${status.reason})`);
+  return "  version:       " + version;
+}
+
+export async function statusCommand(deps: StatusDeps = {}): Promise<void> {
   const cfg = readConfig();
+  const version = deps.version ?? VERSION;
+  const update = await (deps.checkForUpdate ?? ((v: string) => checkForUpdate(v)))(version).catch(
+    (): UpdateStatus => ({ kind: "unknown", current: version, reason: "check failed" }),
+  );
   console.log(pc.bold(pc.cyan("AgentReel status\n")));
+  console.log(versionStatusLine(version, update));
   console.log("  config:        " + (existsSync(configPath()) ? configPath() : pc.red("missing")));
   console.log("  database:      " + (existsSync(dbPath()) ? dbPath() : pc.red("not initialized")));
   console.log(

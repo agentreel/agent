@@ -676,7 +676,7 @@ describe("initCommand policy fetch behaviour", () => {
     try {
       const { initCommand } = await import("../src/commands/init.js");
       const { closeDb } = await import("../src/db.js");
-      await initCommand({ claude: false, cursor: false });
+      await initCommand({ claude: false, cursor: false, daemon: false });
       closeDb();
       expect(fetchPolicyMock).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
@@ -721,7 +721,7 @@ describe("initCommand policy fetch behaviour", () => {
 
       const { initCommand } = await import("../src/commands/init.js");
       const { closeDb } = await import("../src/db.js");
-      await initCommand({ claude: false, cursor: false });
+      await initCommand({ claude: false, cursor: false, daemon: false });
       closeDb();
 
       expect(policyCalls).toBe(1);
