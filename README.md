@@ -21,12 +21,13 @@ npx @agentreel/agent daemon
 
 Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashboard/settings).
 
-`init` installs hooks in `~/.claude/settings.json` and `~/.cursor/hooks.json`, and creates `~/.agentreel/sessions.db`. Use `agentreel init --no-claude` or `--no-cursor` if you only need one client.
+`init` installs hooks in `~/.claude/settings.json` and `~/.cursor/hooks.json`, and creates `~/.agentreel/sessions.db`. Use `agentreel init --no-claude` or `--no-cursor` if you only need one client. `init` prints its version and warns when a newer release is on npm (one anonymous GET to registry.npmjs.org at most once a day from `init` and `status`, fails open; `AGENTREEL_NO_UPDATE_CHECK=1` turns it off). Once a key is linked, `init` starts the background uploader if it isn't running (`--no-daemon` skips that). Hooks fire from both the Cursor IDE and the Cursor Agent CLI (`agent`).
 
 ## What it does
 
 - **Capture**: Lifecycle hooks record tool use, shell output, prompts, and session boundaries into `~/.agentreel/sessions.db`. Optional `agentreel watch` adds manual edits from local history.
 - **Redaction**: Sensitive patterns (tokens, keys, emails, and similar) are scrubbed when events are written to SQLite, before any upload.
+- **Secret files**: Edits and reads of credential files (`.env*` except `.env.example`/`.sample`/`.template`, SSH and cloud credentials, private keys, `.npmrc`, and similar, matched case-insensitively and through symlinks) are recorded as a path-only stub. Their contents never reach `sessions.db`.
 - **Attribution**: Sessions can record OS user, hostname (plain, salted hash, or omitted via `agentreel config hostname`), git user, repo remote with credentials stripped, and branch/commit at start and end (`agentreel config attribution off` disables this).
 - **Upload**: `agentreel daemon` or `agentreel push` sends batches over HTTPS (30 s or 1 MB thresholds, exponential backoff, persistent queue). The SQLite file itself is not uploaded.
 - **Heartbeat and hook gaps**: while the daemon runs it can send a small heartbeat, counts and gaps only (capture state, hooks installed, watcher counters, queue depth, and per gap the tool name, tool_use id and session id; never command text, paths, prompts or hostnames). It is **on by default only when the device is linked to an org workspace**; personal or unlinked installs are off until you run `agentreel heartbeat on`. `AGENTREEL_HEARTBEAT=0` always turns it off. Hook-gap detection watches Claude Code transcripts for tool calls the hooks never saw (Claude Code only). `agentreel doctor` shows the state and why. Turn the watcher off with `AGENTREEL_TRANSCRIPT_WATCH=0`. Details: [docs/heartbeat.md](docs/heartbeat.md).
@@ -40,7 +41,7 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 
 | Command | Description |
 | --- | --- |
-| `agentreel init` | Install hooks and create the local SQLite buffer (`--no-claude`, `--no-cursor`) |
+| `agentreel init` | Install hooks and create the local SQLite buffer (`--no-claude`, `--no-cursor`, `--no-daemon`) |
 | `agentreel link\|auth [api-key]` | Authenticate with agentreel.dev (`--api <url>`) |
 | `agentreel daemon` | Run the background uploader (`--detach` to fork; logs to `~/.agentreel/daemon.log`) |
 | `agentreel stop` | Stop the running background uploader |
@@ -48,7 +49,7 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 | `agentreel status` | Show local capture status, recent sessions, and queue depth |
 | `agentreel scan [session-id]` | Scan a session for risky agent behavior patterns (local, no network) |
 | `agentreel watch` | Watch local history and capture edits as events |
-| `agentreel config [key] [value]` | Show or change settings: `hostname <plain\|hash\|omit>`, `attribution <on\|off>` |
+| `agentreel config [key] [value]` | Show or change settings: `hostname <plain\|hash\|omit>`, `attribution <on\|off>`, `cursor-transcript <on\|off>` (off by default: read Cursor CLI prompts from its transcript when the CLI sends no prompt hook) |
 | `agentreel pause` / `agentreel resume` | Pause or resume local recording (org policy is still enforced). `AGENTREEL_DISABLE=1` skips one session |
 | `agentreel forget [session-ids...]` | Delete captured sessions from the local SQLite buffer (`--all`, `--force`) |
 | `agentreel policy` | Show cached policy source, etag, age, mode, offline setting, and rule counts |
