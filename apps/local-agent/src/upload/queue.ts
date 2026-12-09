@@ -40,6 +40,8 @@ export interface PendingBatch {
   eventIds: string[]; // for the post-write mark
   /** Parallel to eventIds: which session each event belongs to. */
   eventSessionIds: string[];
+  /** True when eligible events may remain behind the event or byte cap. */
+  truncated: boolean;
 }
 
 // Cloud cap is 5 MB; we stay well under that to leave room for JSON framing
@@ -64,25 +66,28 @@ export function takePendingBatch(
   opts: TakeBatchOptions = {},
 ): PendingBatch {
   const db = getDb();
-  // Skip sessions the server parked (plan limit) until their hold expires,
-  // so one refused session can't block everything queued behind it.
+  // Skip parked sessions and events until their holds expire, so one refused
+  // item cannot block everything queued behind it.
   const candidateRows = db
     .prepare(
       `SELECT e.id, e.session_id, e.tool, e.type, e.ts, e.cwd, e.payload
        FROM events e
        LEFT JOIN sessions s ON s.id = e.session_id
        WHERE e.uploaded_at IS NULL
+         AND (e.held_until IS NULL OR e.held_until <= ?)
          AND (s.held_until IS NULL OR s.held_until <= ?)
-       ORDER BY e.ts ASC
+       ORDER BY e.ts ASC, e.id ASC
        LIMIT ?`,
     )
-    .all(now, maxEvents) as DBEventRow[];
+    .all(now, now, maxEvents) as DBEventRow[];
 
-  if (candidateRows.length === 0) return { sessions: [], events: [], eventIds: [], eventSessionIds: [] };
+  if (candidateRows.length === 0) {
+    return { sessions: [], events: [], eventIds: [], eventSessionIds: [], truncated: false };
+  }
 
   // Trim to byte budget. Always include at least one event so a single
-  // oversized payload doesn't get stuck in the queue forever — the server
-  // can reject it and we'll mark it uploaded to skip past.
+  // oversized payload can be isolated and parked instead of blocking the
+  // queue forever.
   const eventRows: DBEventRow[] = [];
   let bytes = 0;
   for (const row of candidateRows) {
@@ -92,12 +97,64 @@ export function takePendingBatch(
     bytes += rowBytes;
   }
 
+  return buildPendingBatch(
+    eventRows,
+    opts,
+    candidateRows.length > eventRows.length || candidateRows.length === maxEvents,
+  );
+}
+
+/**
+ * Rebuild a batch for specific pending events, preserving the caller's order.
+ * Used to bisect a payload-rejected batch. Session-derived fields such as
+ * guard findings and policy decisions are rebuilt for only these events, so
+ * a rejected derived field cannot leak into every smaller retry.
+ */
+export function takePendingBatchByIds(
+  eventIds: string[],
+  now = Date.now(),
+  opts: TakeBatchOptions = {},
+): PendingBatch {
+  if (eventIds.length === 0) {
+    return { sessions: [], events: [], eventIds: [], eventSessionIds: [], truncated: false };
+  }
+  const db = getDb();
+  const placeholders = eventIds.map(() => "?").join(",");
+  const rows = db
+    .prepare(
+      `SELECT e.id, e.session_id, e.tool, e.type, e.ts, e.cwd, e.payload
+       FROM events e
+       LEFT JOIN sessions s ON s.id = e.session_id
+       WHERE e.id IN (${placeholders})
+         AND e.uploaded_at IS NULL
+         AND (e.held_until IS NULL OR e.held_until <= ?)
+         AND (s.held_until IS NULL OR s.held_until <= ?)`,
+    )
+    .all(...eventIds, now, now) as DBEventRow[];
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const ordered = eventIds.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [row] : [];
+  });
+  return buildPendingBatch(ordered, opts);
+}
+
+function buildPendingBatch(
+  eventRows: DBEventRow[],
+  opts: TakeBatchOptions,
+  truncated = false,
+): PendingBatch {
+  if (eventRows.length === 0) {
+    return { sessions: [], events: [], eventIds: [], eventSessionIds: [], truncated: false };
+  }
+  const db = getDb();
   const sessionIds = [...new Set(eventRows.map((e) => e.session_id))];
   const placeholders = sessionIds.map(() => "?").join(",");
   const sessionRows = db
     .prepare(
       `SELECT id, tool, started_at, ended_at, cwd, total_cost_cents, total_tokens, attribution
-       FROM sessions WHERE id IN (${placeholders})`,
+       FROM sessions WHERE id IN (${placeholders})
+       ORDER BY started_at ASC, id ASC`,
     )
     .all(...sessionIds) as DBSessionRow[];
 
@@ -108,15 +165,23 @@ export function takePendingBatch(
   const scanBudget = opts.scanBudget ?? new ScanBudget();
 
   const sessions: IngestSession[] = sessionRows.map((s) => {
+    const attribution = s.attribution ? safeParse(s.attribution) : undefined;
     const base: IngestSession = {
       id: s.id,
       tool: s.tool,
       started_at: s.started_at,
-      ended_at: s.ended_at,
-      cwd: s.cwd,
-      total_cost_cents: s.total_cost_cents,
-      total_tokens: s.total_tokens,
-      ...(s.attribution ? { attribution: safeParse(s.attribution) } : {}),
+      // The ingest schema treats these as optional, not nullable. Omit
+      // unknown values instead of sending explicit nulls that reject the
+      // whole batch.
+      ...(s.ended_at !== null && Number.isFinite(s.ended_at) ? { ended_at: s.ended_at } : {}),
+      ...(s.cwd ? { cwd: s.cwd } : {}),
+      ...(s.total_cost_cents !== null && Number.isFinite(s.total_cost_cents)
+        ? { total_cost_cents: s.total_cost_cents }
+        : {}),
+      ...(s.total_tokens !== null && Number.isFinite(s.total_tokens)
+        ? { total_tokens: s.total_tokens }
+        : {}),
+      ...(attribution !== undefined && attribution !== null ? { attribution } : {}),
     };
 
     const sessionEvents = eventRows.filter((e) => e.session_id === s.id);
@@ -204,7 +269,7 @@ export function takePendingBatch(
     ts: e.ts,
     type: e.type,
     tool: e.tool,
-    cwd: e.cwd,
+    ...(e.cwd ? { cwd: e.cwd } : {}),
     payload: capPayloadFields(safeParse(e.payload)),
   }));
 
@@ -213,6 +278,7 @@ export function takePendingBatch(
     events,
     eventIds: eventRows.map((r) => r.id),
     eventSessionIds: eventRows.map((r) => r.session_id),
+    truncated,
   };
 }
 

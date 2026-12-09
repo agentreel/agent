@@ -9,6 +9,7 @@ export function getDb(): DB {
   if (_db) return _db;
   ensureAgentreelDir();
   const db = new Database(dbPath());
+  db.pragma("busy_timeout = 5000");
   db.pragma("journal_mode = WAL");
   db.pragma("synchronous = NORMAL");
   migrate(db);
@@ -46,13 +47,33 @@ function migrate(db: DB): void {
   `);
   // v0.1.6: sessions the server refused (plan limit) are parked until
   // held_until so they don't block the queue or cause a retry loop.
-  const cols = new Set(
-    (db.prepare(`PRAGMA table_info(sessions)`).all() as Array<{ name: string }>).map((c) => c.name),
-  );
-  if (!cols.has("held_until")) db.exec(`ALTER TABLE sessions ADD COLUMN held_until INTEGER`);
-  if (!cols.has("held_reason")) db.exec(`ALTER TABLE sessions ADD COLUMN held_reason TEXT`);
+  addColumnIfMissing(db, "sessions", "held_until", "INTEGER");
+  addColumnIfMissing(db, "sessions", "held_reason", "TEXT");
   // v0.1.7: who/where ran the agent (JSON, see attribution.ts).
-  if (!cols.has("attribution")) db.exec(`ALTER TABLE sessions ADD COLUMN attribution TEXT`);
+  addColumnIfMissing(db, "sessions", "attribution", "TEXT");
+  // A single payload-rejected event can be parked without holding the rest
+  // of its session, or every later event in the upload queue, hostage.
+  addColumnIfMissing(db, "events", "held_until", "INTEGER");
+  addColumnIfMissing(db, "events", "held_reason", "TEXT");
+}
+
+function addColumnIfMissing(
+  db: DB,
+  table: "sessions" | "events",
+  column: string,
+  type: "INTEGER" | "TEXT",
+): void {
+  const hasColumn = () =>
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(
+      (col) => col.name === column,
+    );
+  if (hasColumn()) return;
+  try {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  } catch (err) {
+    // Another process may have completed the same migration after our check.
+    if (!hasColumn()) throw err;
+  }
 }
 
 /** For tests: close and forget the cached handle. */
@@ -81,16 +102,18 @@ export function setMeta(key: string, value: string | null): void {
   ).run(key, value);
 }
 
-/** Bytes waiting to upload, excluding sessions parked by the server. */
+/** Bytes waiting to upload, excluding parked sessions and events. */
 export function pendingByteSize(now = Date.now()): number {
   const db = getDb();
   const row = db
     .prepare(
       `SELECT COALESCE(SUM(LENGTH(e.payload)), 0) AS bytes
        FROM events e LEFT JOIN sessions s ON s.id = e.session_id
-       WHERE e.uploaded_at IS NULL AND (s.held_until IS NULL OR s.held_until <= ?)`,
+       WHERE e.uploaded_at IS NULL
+         AND (e.held_until IS NULL OR e.held_until <= ?)
+         AND (s.held_until IS NULL OR s.held_until <= ?)`,
     )
-    .get(now) as { bytes: number };
+    .get(now, now) as { bytes: number };
   return row.bytes;
 }
 
@@ -131,10 +154,12 @@ export function countEvents(now = Date.now()): { total: number; pending: number;
     .get() as { c: number };
   const held = db
     .prepare(
-      `SELECT COUNT(*) AS c FROM events e JOIN sessions s ON s.id = e.session_id
-       WHERE e.uploaded_at IS NULL AND s.held_until IS NOT NULL AND s.held_until > ?`,
+      `SELECT COUNT(*) AS c FROM events e LEFT JOIN sessions s ON s.id = e.session_id
+       WHERE e.uploaded_at IS NULL
+         AND ((e.held_until IS NOT NULL AND e.held_until > ?)
+           OR (s.held_until IS NOT NULL AND s.held_until > ?))`,
     )
-    .get(now) as { c: number };
+    .get(now, now) as { c: number };
   return { total: total.c, pending: pending.c, held: held.c };
 }
 
@@ -163,6 +188,46 @@ export function listHeldSessions(now = Date.now()): Array<{ id: string; held_unt
        WHERE held_until IS NOT NULL AND held_until > ? ORDER BY started_at`,
     )
     .all(now) as Array<{ id: string; held_until: number; held_reason: string | null }>;
+}
+
+/** Park individual payload-rejected events; they are skipped until `until`. */
+export function holdEvents(ids: string[], until: number, reason: string): string[] {
+  if (ids.length === 0) return [];
+  const db = getDb();
+  const stmt = db.prepare(
+    `UPDATE events SET held_until = ?, held_reason = ? WHERE id = ? AND uploaded_at IS NULL`,
+  );
+  return db.transaction((xs: string[]) =>
+    xs.filter((id) => stmt.run(until, reason, id).changes > 0),
+  )(ids);
+}
+
+/** Make every held event eligible for upload again. */
+export function releaseHeldEvents(): number {
+  const db = getDb();
+  return db.prepare(`UPDATE events SET held_until = NULL, held_reason = NULL WHERE held_until IS NOT NULL`).run()
+    .changes;
+}
+
+export function listHeldEvents(now = Date.now()): Array<{
+  id: string;
+  session_id: string;
+  held_until: number;
+  held_reason: string | null;
+}> {
+  const db = getDb();
+  return db
+    .prepare(
+      `SELECT id, session_id, held_until, held_reason FROM events
+       WHERE uploaded_at IS NULL AND held_until IS NOT NULL AND held_until > ?
+       ORDER BY ts`,
+    )
+    .all(now) as Array<{
+    id: string;
+    session_id: string;
+    held_until: number;
+    held_reason: string | null;
+  }>;
 }
 
 export function listRecentSessions(limit = 10): Array<{
