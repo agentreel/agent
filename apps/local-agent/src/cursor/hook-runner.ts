@@ -9,6 +9,7 @@ import {
 } from "../config.js";
 import { insertEvent, upsertSession } from "../db.js";
 import { applyIgnoreRules } from "../hooks/ignore-payload.js";
+import { applySecretFileSkip } from "../capture/secret-skip.js";
 import { cursorHooksPath, logPath, ensureAgentreelDir } from "../paths.js";
 import {
   enforcementExpected,
@@ -98,7 +99,7 @@ export function recordCursorHook(eventArg: string | undefined, input: CursorHook
     logError(err);
   }
   // .agentreelignore first (drops contents of ignored files), then scrub.
-  const payload = scrubAny(applyIgnoreRules({ ...n.payload, cwd: n.cwd } as never));
+  const payload = scrubAny(applySecretFileSkip(applyIgnoreRules({ ...n.payload, cwd: n.cwd } as never) as never));
   const event: AgentEvent = {
     id: nanoid(),
     sessionId: n.sessionId,
