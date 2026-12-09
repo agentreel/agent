@@ -90,7 +90,25 @@ describe("commandVariants work on pipe-heavy input", () => {
   });
 });
 
-describe("isSecretPath fast path is behaviour-preserving", () => {
+describe("isSecretPath fast path is behaviour-preserving and only widens", () => {
+  // guard/secret-paths.ts merged this list with SECRET004's. Those are the
+  // only additions for shell words; everything else must agree exactly.
+  const ADDED = [
+    /(^|\/)\.ssh\/(config|authorized_keys)$/i,
+    /(^|\/)\.aws\/config$/i,
+    /(^|\/)service-account[^/]*\.json$/i,
+  ];
+  const addedRule = (s: string): boolean => {
+    let p = s.trim();
+    if (p.startsWith("@")) p = p.slice(1);
+    const eq = p.startsWith("-") ? p.indexOf("=") : -1;
+    if (eq >= 0) p = p.slice(eq + 1);
+    if (p.startsWith("@")) p = p.slice(1);
+    p = p.replace(/\\/g, "/");
+    // The shared matcher trims again after "@" or "-flag=" is stripped, so
+    // "@ .env" is now a secret too.
+    return ADDED.some((re) => re.test(p.trim())) || oldIsSecretPath(p.trim());
+  };
   // Frozen copy of the implementation at c8b5118 (before the "." fast path).
   const SECRET_ENV_EXAMPLE = /(^|\/)\.env\.(example|sample|template|dist)$/i;
   function oldIsSecretPath(raw: string): boolean {
@@ -125,14 +143,16 @@ describe("isSecretPath fast path is behaviour-preserving", () => {
     "config", ".docker", "config.json", "home", "user", "x\u0307", "\uFF0Eenv", "\u2024env",
   ];
 
-  it("agrees with the pre-fix implementation on every short combination and a seeded fuzz", () => {
+  it("matches everything the pre-fix implementation matched, and only the merged additions beyond it", () => {
     let n = 0;
     let trues = 0;
     const check = (s: string): void => {
       n++;
       const want = oldIsSecretPath(s);
       if (want) trues++;
-      expect(isSecretPath(s), JSON.stringify(s)).toBe(want);
+      const got = isSecretPath(s);
+      if (want) expect(got, JSON.stringify(s)).toBe(true);
+      else if (got) expect(addedRule(s), `unexpected new match ${JSON.stringify(s)}`).toBe(true);
     };
     for (const a of PARTS) for (const b of PARTS) {
       check(a + b);
