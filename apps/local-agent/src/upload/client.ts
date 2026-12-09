@@ -22,10 +22,12 @@ export interface IngestSession {
   id: string;
   tool: string;
   started_at: number;
-  ended_at?: number | null;
-  cwd?: string | null;
-  total_cost_cents?: number | null;
-  total_tokens?: number | null;
+  // Optional means omit the key when the local value is unknown. The ingest
+  // schema accepts a missing value, but not an explicit null for these fields.
+  ended_at?: number;
+  cwd?: string;
+  total_cost_cents?: number;
+  total_tokens?: number;
   /** Who/where ran the agent (agent >= 0.1.7). Older servers ignore it. */
   attribution?: unknown;
   /**
@@ -47,7 +49,7 @@ export interface IngestEvent {
   ts: number;
   type: string;
   tool: string;
-  cwd?: string | null;
+  cwd?: string;
   payload: unknown;
 }
 

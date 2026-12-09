@@ -191,6 +191,14 @@ export async function daemonCommand(opts: DaemonOpts = {}): Promise<void> {
               pc.dim(" (kept locally, retried later)"),
           );
         }
+        if (res.heldEvents.length > 0) {
+          console.log(
+            pc.dim(`  [${ts()}]`) +
+              pc.yellow(" · ") +
+              `${res.heldEvents.length} event(s) not uploaded: ${res.heldMessage ?? "invalid payload"}` +
+              pc.dim(" (kept locally, retried later)"),
+          );
+        }
         if (!res.moreAvailable) break;
       }
     } catch (err) {

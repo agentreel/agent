@@ -7,7 +7,14 @@ import {
   configPath,
   daemonPidPath,
 } from "../paths.js";
-import { countEvents, getMeta, listHeldSessions, listRecentSessions, pendingByteSize } from "../db.js";
+import {
+  countEvents,
+  getMeta,
+  listHeldEvents,
+  listHeldSessions,
+  listRecentSessions,
+  pendingByteSize,
+} from "../db.js";
 import { isCaptureDisabledByEnv, readConfig } from "../config.js";
 import { policyStatusLines } from "../policy/signature-status.js";
 import { nativeCursorHooksInstalled } from "../cursor/hook-runner.js";
@@ -109,14 +116,25 @@ export async function statusCommand(): Promise<void> {
   console.log(`  pending upload:   ${pending - held}` + (pending - held > 0 ? pc.dim(` (${fmtBytes(pendingBytes)})`) : ""));
   if (held > 0) {
     const sessionsHeld = listHeldSessions();
+    const eventsHeld = listHeldEvents();
     const limitMsg = getMeta(META_LAST_LIMIT_MSG);
+    const heldParts = [
+      ...(sessionsHeld.length > 0 ? [`${sessionsHeld.length} session(s)`] : []),
+      ...(eventsHeld.length > 0 ? [`${eventsHeld.length} event(s)`] : []),
+    ];
+    const heldReason =
+      eventsHeld[0]?.held_reason ?? sessionsHeld[0]?.held_reason ?? "rejected";
     console.log(
       `  held (not sent):  ` +
-        pc.yellow(`${held} events in ${sessionsHeld.length} session(s)`) +
-        pc.dim(` · ${sessionsHeld[0]?.held_reason ?? "rejected"}`),
+        pc.yellow(`${held} events${heldParts.length > 0 ? ` (${heldParts.join(", ")})` : ""}`) +
+        pc.dim(` · ${heldReason}`),
     );
     if (limitMsg) console.log(pc.dim(`    ${limitMsg}`));
-    console.log(pc.dim("    retried automatically; run `agentreel push --retry-held` after upgrading"));
+    console.log(
+      pc.dim(
+        "    retried automatically; run `agentreel push --retry-held` after fixing the cause",
+      ),
+    );
   }
 
   const lastSync = numMeta(META_LAST_SYNC_AT);

@@ -68,7 +68,7 @@ program
 program
   .command("push")
   .description("upload pending events to agentreel.dev")
-  .option("--retry-held", "retry sessions the server refused earlier (e.g. after upgrading your plan)")
+  .option("--retry-held", "retry sessions and events held earlier (e.g. after upgrading or fixing a payload)")
   .action(async (opts: { retryHeld?: boolean }) => {
     await pushCommand(opts);
   });

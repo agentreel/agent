@@ -2,7 +2,12 @@ import pc from "picocolors";
 import { readConfig } from "../config.js";
 import { flushOnce } from "../upload/flush.js";
 import { IngestError } from "../upload/client.js";
-import { listHeldSessions, releaseHeldSessions } from "../db.js";
+import {
+  listHeldEvents,
+  listHeldSessions,
+  releaseHeldEvents,
+  releaseHeldSessions,
+} from "../db.js";
 
 export async function pushCommand(opts: { retryHeld?: boolean } = {}): Promise<void> {
   const cfg = readConfig();
@@ -12,14 +17,21 @@ export async function pushCommand(opts: { retryHeld?: boolean } = {}): Promise<v
   }
 
   if (opts.retryHeld) {
-    const n = releaseHeldSessions();
-    if (n > 0) console.log(pc.dim(`  retrying ${n} held session(s)`));
+    const sessions = releaseHeldSessions();
+    const events = releaseHeldEvents();
+    if (sessions > 0 || events > 0) {
+      console.log(
+        pc.dim(`  retrying ${sessions} held session(s) and ${events} held event(s)`),
+      );
+    }
   }
 
   let totalSessions = 0;
   let totalEvents = 0;
   let limitMessage: string | undefined;
-  const held = new Set<string>();
+  let heldMessage: string | undefined;
+  const heldSessions = new Set<string>();
+  const heldEvents = new Set<string>();
 
   // Drain in batches of MAX_BATCH_EVENTS / MAX_BATCH_BYTES until empty.
   for (;;) {
@@ -42,26 +54,50 @@ export async function pushCommand(opts: { retryHeld?: boolean } = {}): Promise<v
     }
     totalSessions += res.uploadedSessions;
     totalEvents += res.uploadedEvents;
-    for (const id of res.heldSessions) held.add(id);
+    for (const id of res.heldSessions) heldSessions.add(id);
+    for (const id of res.heldEvents) heldEvents.add(id);
     if (res.limitMessage) limitMessage = res.limitMessage;
+    if (res.heldMessage) heldMessage = res.heldMessage;
     if (!res.moreAvailable) break;
   }
 
-  const stillHeld = listHeldSessions();
-  if (held.size > 0 || stillHeld.length > 0) {
-    const n = Math.max(held.size, stillHeld.length);
+  const stillHeldSessions = listHeldSessions();
+  const stillHeldEvents = listHeldEvents();
+  if (heldSessions.size > 0 || stillHeldSessions.length > 0) {
+    const n = Math.max(heldSessions.size, stillHeldSessions.length);
     console.log(
       pc.yellow("!") +
         ` ${n} session(s) not uploaded: ${limitMessage ?? "over your plan's session limit"}`,
     );
+  }
+  if (heldEvents.size > 0 || stillHeldEvents.length > 0) {
+    const n = Math.max(heldEvents.size, stillHeldEvents.length);
     console.log(
-      pc.dim("  they stay on this machine and are retried automatically; after upgrading run ") +
+      pc.yellow("!") +
+        ` ${n} event(s) not uploaded: ${heldMessage ?? "invalid payload"}`,
+    );
+  }
+  if (
+    heldSessions.size > 0 ||
+    heldEvents.size > 0 ||
+    stillHeldSessions.length > 0 ||
+    stillHeldEvents.length > 0
+  ) {
+    console.log(
+      pc.dim("  they stay on this machine and are retried automatically; after fixing the cause run ") +
         pc.cyan("agentreel push --retry-held"),
     );
   }
 
   if (totalEvents === 0) {
-    console.log(pc.green("✓") + " queue is empty — nothing to upload.");
+    if (
+      heldSessions.size === 0 &&
+      heldEvents.size === 0 &&
+      stillHeldSessions.length === 0 &&
+      stillHeldEvents.length === 0
+    ) {
+      console.log(pc.green("✓") + " queue is empty — nothing to upload.");
+    }
     return;
   }
   console.log(
