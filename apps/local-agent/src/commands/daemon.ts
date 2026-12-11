@@ -256,35 +256,53 @@ function sleepInterruptible(ms: number, shouldStop: () => boolean): Promise<void
   });
 }
 
-function spawnDetached(): void {
-  ensureAgentreelDir();
-  // If a live pid is already on disk, refuse — we'd just hit the same
-  // claimPidFile check from inside the child and lose stderr to the log.
-  if (existsSync(daemonPidPath())) {
-    const raw = readFileSync(daemonPidPath(), "utf8").trim();
-    const pid = Number(raw);
-    if (Number.isFinite(pid) && pid > 0 && isAlive(pid)) {
-      console.error(pc.red(`✗ daemon already running (pid ${pid})`));
-      console.error(pc.dim("  use ") + pc.cyan("agentreel stop") + pc.dim(" first"));
-      process.exit(1);
-    }
+/** Pid of the running daemon from the pid file, or null when none is alive. */
+export function runningDaemonPid(): number | null {
+  if (!existsSync(daemonPidPath())) return null;
+  try {
+    const pid = Number(readFileSync(daemonPidPath(), "utf8").trim());
+    return Number.isFinite(pid) && pid > 0 && isAlive(pid) ? pid : null;
+  } catch {
+    return null;
   }
+}
 
+export type StartDaemonResult = { started: true; pid: number | undefined } | { started: false; pid: number };
+
+/**
+ * Fork `agentreel daemon` into the background, logging to daemon.log.
+ * Does nothing and returns the pid when a live daemon already holds the pid
+ * file. Never exits the process; callers decide what to print.
+ */
+export function startDaemonDetached(entry: string = process.argv[1]!): StartDaemonResult {
+  ensureAgentreelDir();
+  const running = runningDaemonPid();
+  if (running) return { started: false, pid: running };
   // Open the log in append mode so child stdout/stderr persist across
   // restarts. argv[0] is the same node binary; pass `daemon` (no
   // --detach) so the child runs the foreground loop.
   const out = openSync(daemonLogPath(), "a");
   const err = openSync(daemonLogPath(), "a");
-  const child = spawn(process.execPath, [process.argv[1]!, "daemon"], {
+  const child = spawn(process.execPath, [entry, "daemon"], {
     detached: true,
     stdio: ["ignore", out, err],
     env: process.env,
   });
   // Don't keep the parent alive waiting on the child; let it become
-  // an orphan adopted by init. Releasing the IPC handle is necessary
-  // even though we passed `ignore` — defensive.
+  // an orphan adopted by init.
   child.unref();
-  console.log(pc.green("●") + ` daemon started (pid ${child.pid})`);
+  return { started: true, pid: child.pid };
+}
+
+function spawnDetached(): void {
+  const r = startDaemonDetached();
+  if (!r.started) {
+    // Refuse a second daemon: the child would hit claimPidFile and lose stderr to the log.
+    console.error(pc.red(`✗ daemon already running (pid ${r.pid})`));
+    console.error(pc.dim("  use ") + pc.cyan("agentreel stop") + pc.dim(" first"));
+    process.exit(1);
+  }
+  console.log(pc.green("●") + ` daemon started (pid ${r.pid})`);
   console.log(pc.dim(`  log: ${daemonLogPath()}`));
   console.log(pc.dim(`  stop: agentreel stop`));
 }

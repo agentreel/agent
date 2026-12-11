@@ -2,11 +2,7 @@ import { Command, CommanderError } from "commander";
 import { initCommand } from "./commands/init.js";
 import { flushCliTelemetry, runCliTelemetry } from "./telemetry.js";
 
-// Replaced at build time by tsup's `define`. Fallback covers running via
-// ts-node where the literal isn't substituted.
-declare const __AGENTREEL_VERSION__: string;
-const VERSION =
-  typeof __AGENTREEL_VERSION__ === "string" ? __AGENTREEL_VERSION__ : "dev";
+import { VERSION } from "./version.js";
 import { statusCommand } from "./commands/status.js";
 import { linkCommand, logoutCommand, uninstallCommand } from "./commands/auth.js";
 import { watchCommand } from "./commands/watch.js";
@@ -38,7 +34,8 @@ program
   .description("install Claude Code and Cursor hooks and create the local SQLite buffer")
   .option("--no-claude", "skip the Claude Code hooks")
   .option("--no-cursor", "skip the Cursor hooks (~/.cursor/hooks.json)")
-  .action(async (opts: { claude?: boolean; cursor?: boolean }) => {
+  .option("--no-daemon", "do not start the background uploader, even when linked")
+  .action(async (opts: { claude?: boolean; cursor?: boolean; daemon?: boolean }) => {
     await initCommand(opts);
   });
 
@@ -143,7 +140,7 @@ program
 
 program
   .command("config [key] [value]")
-  .description("show or change settings: hostname <plain|hash|omit>, attribution <on|off>")
+  .description("show or change settings: hostname <plain|hash|omit>, attribution <on|off>, cursor-transcript <on|off>")
   .action((key?: string, value?: string) => {
     configCommand(key, value);
   });

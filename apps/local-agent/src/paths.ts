@@ -17,6 +17,10 @@ export const queueDir = (): string => join(agentreelDir(), "queue");
 export const logPath = (): string => join(agentreelDir(), "agent.log");
 export const daemonPidPath = (): string => join(agentreelDir(), "daemon.pid");
 export const daemonLogPath = (): string => join(agentreelDir(), "daemon.log");
+/** One small file per running Cursor Agent CLI process: its session id. */
+export const cursorCliSessionsDir = (): string => join(agentreelDir(), "cursor-cli");
+/** Cached npm latest-version answer (agentreel init / status). */
+export const updateCheckPath = (): string => join(agentreelDir(), "update-check.json");
 
 /**
  * Sticky "this machine was bound to an enforcing org" state. Deliberately
