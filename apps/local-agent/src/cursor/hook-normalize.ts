@@ -143,9 +143,25 @@ export function isCursorPreExecHook(hook: string | undefined): boolean {
   return canonical !== undefined && PRE_EXEC_SET.has(canonical);
 }
 
+/** The first non-empty conversation id Cursor sent. The CLI can send "". */
+export function cursorConversationId(input: CursorHookInput): string | undefined {
+  for (const v of [input.conversation_id, input.session_id]) {
+    if (typeof v === "string" && v.trim().length > 0) return v.trim();
+  }
+  return undefined;
+}
+
 export function cursorSessionId(input: CursorHookInput): string {
-  const id = input.conversation_id ?? input.session_id;
+  const id = cursorConversationId(input);
   return id ? `cursor-${id}` : "cursor-unknown";
+}
+
+/** Where a Cursor hook came from, when we can tell. Only "cli" is detected today. */
+export type CursorSurface = "cli";
+
+export interface CursorSessionContext {
+  sessionId: string;
+  surface?: CursorSurface;
 }
 
 export function cursorCwd(input: CursorHookInput, env: NodeJS.ProcessEnv = process.env): string | undefined {
@@ -206,16 +222,18 @@ export function normalizeCursorHook(
   input: CursorHookInput,
   now: number = Date.now(),
   env: NodeJS.ProcessEnv = process.env,
+  session?: CursorSessionContext,
 ): NormalizedCursorEvent | null {
   const hook = canonicalHookName(input.hook_event_name) ?? canonicalHookName(eventArg);
   if (!hook) return null;
-  const sessionId = cursorSessionId(input);
+  const sessionId = session?.sessionId ?? cursorSessionId(input);
   const cwd = cursorCwd(input, env);
   const base = {
     cursor_hook: hook,
     source: "cursor-hooks",
+    ...(session?.surface ? { surface: session.surface } : {}),
     ...(input.generation_id ? { generation_id: input.generation_id } : {}),
-    ...(input.model ? { model: input.model } : {}),
+    ...(input.model && input.model !== "unknown" ? { model: input.model } : {}),
     ...(cwd ? { cwd } : {}),
   };
   const ev = (type: EventType, payload: Record<string, unknown>, extra: Partial<NormalizedCursorEvent> = {}) =>

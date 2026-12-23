@@ -9,6 +9,8 @@ import { join } from "node:path";
 const home = mkdtempSync(join(tmpdir(), "agentreel-suite-home-"));
 process.env.HOME = home;
 process.env.USERPROFILE = home;
+// No test may reach the npm registry; update-check tests inject their own fetch.
+process.env.AGENTREEL_NO_UPDATE_CHECK = "1";
 process.on("exit", () => {
   try {
     rmSync(home, { recursive: true, force: true });

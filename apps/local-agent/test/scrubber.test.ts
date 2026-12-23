@@ -129,3 +129,36 @@ describe("idempotency", () => {
     expect(scrubString(once)).toBe(once);
   });
 });
+
+describe("agentreel keys", () => {
+  // Obviously fake values: the body spells FAKE and repeats, nothing real.
+  const LIVE = "ar_live_" + "FAKEfakeFAKEfake0000000000000000-_FAKEfake";
+  const ORG = "ar_org_" + "FAKE0000FAKE0000FAKE0000FAKE";
+  const TEST = "ar_test_" + "FAKEfakeFAKEfake1111";
+
+  it("redacts a pasted ar_live_ key in link output and env lines", () => {
+    for (const s of [`agentreel link ${LIVE}`, `{"apiKey":"${LIVE}"}`, `ok ${LIVE} done`]) {
+      const out = scrubString(s);
+      expect(out).not.toContain("FAKEfakeFAKE");
+      expect(out).toContain("[REDACTED:agentreel-key]");
+    }
+    // A KEY= line is caught by dotenv-secret first; the value is still gone.
+    expect(scrubString(`AGENTREEL_KEY=${LIVE}`)).not.toContain("FAKEfakeFAKE");
+  });
+
+  it("redacts ar_org_ ingest tokens and ar_test_ keys", () => {
+    expect(scrubString(`Bearer-less ${ORG}`)).toContain("[REDACTED:agentreel-key]");
+    expect(scrubString(TEST)).toBe("[REDACTED:agentreel-key]");
+  });
+
+  it("leaves short prefixes and prose alone", () => {
+    expect(scrubString("keys start with ar_live_")).toBe("keys start with ar_live_");
+    expect(scrubString("ar_live_abc")).toBe("ar_live_abc");
+    expect(scrubString("radar_live_feed_v2")).toBe("radar_live_feed_v2");
+  });
+
+  it("is idempotent", () => {
+    const once = scrubString(`k=${LIVE}`);
+    expect(scrubString(once)).toBe(once);
+  });
+});
