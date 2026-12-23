@@ -589,3 +589,20 @@ export function inspectCursorHookScrub(path: string = cursorHooksPath()): Cursor
     return { entries: 0, unscrubbed: 0 };
   }
 }
+
+export function listCursorHookCommands(path: string = cursorHooksPath()): string[] {
+  if (!existsSync(path)) return [];
+  try {
+    const file = read(path);
+    const out: string[] = [];
+    for (const defs of Object.values(file.hooks ?? {})) {
+      for (const d of Array.isArray(defs) ? defs : []) {
+        if (!isOurs(d)) continue;
+        if (typeof d.command === "string") out.push(d.command);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
