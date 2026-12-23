@@ -2,7 +2,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { sep } from "node:path";
 import pc from "picocolors";
-import { installClaudeCodeHooks, quotePath } from "../hooks/install.js";
+import { installClaudeCodeHooks, pinNodePrefix } from "../hooks/install.js";
 import { normalizeHookCommandOverride } from "../hooks/normalize-hook-command.js";
 import { tokenize } from "../hooks/hook-command.js";
 import { installCursorHooks } from "../cursor/hooks-install.js";
@@ -49,7 +49,7 @@ function chooseHookPrefix(bin: ResolvedBinary): { prefix: string; mode: "absolut
   if (bin.isEphemeral) {
     return { prefix: `npx -y ${PACKAGE_NAME}`, mode: "npx" };
   }
-  return { prefix: quotePath(bin.absolutePath), mode: "absolute" };
+  return { prefix: pinNodePrefix(bin.absolutePath), mode: "absolute" };
 }
 
 export interface InitOptions {

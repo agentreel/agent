@@ -3,7 +3,8 @@
  * A path fails if the binary is not safely root-owned, is group- or
  * world-writable, or any parent directory is writable by a non-root user.
  */
-import { lstatSync, realpathSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { stripHookScrubWrapper, tokenize, usesPowerShellSingleQuotes } from "../hooks/hook-command.js";
 import type { ManagedPlatform } from "./pack.js";
@@ -43,11 +44,40 @@ export interface InspectHookPathOptions {
   realpath?: RealpathFn;
 }
 
-export function hookCommandBinaryPath(hookCommand: string): string | null {
+function commandBasename(p: string): string {
+  const cleaned = p.replace(/\\/g, "/");
+  const i = cleaned.lastIndexOf("/");
+  return i >= 0 ? cleaned.slice(i + 1) : cleaned;
+}
+
+export function isNodeExecutable(p: string): boolean {
+  return /^(node|nodejs)(\.exe)?$/i.test(commandBasename(p));
+}
+
+function isJsEntrypoint(p: string): boolean {
+  return /\.(?:c|m)?js$/i.test(p);
+}
+
+export function hookCommandBinaryPaths(hookCommand: string): string[] {
   const trimmed = stripHookScrubWrapper(hookCommand).trim();
-  if (!trimmed) return null;
+  if (!trimmed) return [];
   const style = usesPowerShellSingleQuotes(trimmed) ? "powershell" : "posix";
-  return tokenize(trimmed, { singleQuotes: style })[0] ?? null;
+  const tokens = tokenize(trimmed, { singleQuotes: style });
+  if (tokens.length === 0) return [];
+  const first = tokens[0]!;
+  if (!isNodeExecutable(first)) return [first];
+  const out = [first];
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i]!;
+    if (t === "hook" || t === "cursor-hook") break;
+    if (t.startsWith("-")) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+export function hookCommandBinaryPath(hookCommand: string): string | null {
+  return hookCommandBinaryPaths(hookCommand)[0] ?? null;
 }
 
 function defaultStat(path: string): PathIdentity | null {
@@ -146,14 +176,14 @@ export function hookPathChain(hookPath: string, root: string): { file: string; p
 }
 
 export function inspectHookCommandPath(hookCommand: string, opts: InspectHookPathOptions): HookPathInspection {
-  const raw = hookCommandBinaryPath(hookCommand);
-  if (!raw || !isAbsolute(raw)) {
+  const targets = hookCommandBinaryPaths(hookCommand);
+  if (targets.length === 0) {
     return {
-      checkedPath: raw,
+      checkedPath: null,
       missing: true,
       issues: [
         {
-          path: raw ?? hookCommand,
+          path: hookCommand,
           reason: "is not an absolute path to a hook binary, so its ownership cannot be verified",
         },
       ],
@@ -161,38 +191,152 @@ export function inspectHookCommandPath(hookCommand: string, opts: InspectHookPat
   }
 
   const root = opts.root ?? "/";
-  const staged = hookPathChain(raw, root);
-  const live = hookPathChain(raw, "/");
   const realpath = opts.realpath ?? defaultRealpath;
   const stat = opts.stat ?? defaultStat;
+  const issues: HookPathIssue[] = [];
+  const seenIssues = new Set<string>();
+  const checkedPaths: string[] = [];
+  let missing = false;
+  let checkedPath: string | null = null;
 
-  // Prefer the copy under --root when it exists (image builds). Otherwise
-  // check the path as it will run on the machine (policy-file staging and
-  // the default "this binary" path). A symlink into a user-writable tree
-  // is resolved and inspected; parents are not walked above the staging root
-  // when the file we checked lives there.
-  const stagedResolved = realpath(staged.file);
-  const liveResolved = root === "/" ? stagedResolved : realpath(live.file);
-  const file = stagedResolved ?? liveResolved;
-  if (!file) {
-    return { checkedPath: staged.file, missing: true, issues: [] };
-  }
-  const checkedStaged = stagedResolved !== null && (file === staged.file || file.startsWith(`${staged.stop}/`));
-  const parents = hookPathChain(file, checkedStaged ? root : "/").parents;
+  const pushIssue = (issue: HookPathIssue) => {
+    const key = `${issue.path}\0${issue.reason}`;
+    if (seenIssues.has(key)) return;
+    seenIssues.add(key);
+    issues.push(issue);
+  };
 
-  const fileId = stat(file);
-  if (!fileId) {
-    return { checkedPath: file, missing: true, issues: [] };
+  for (const raw of targets) {
+    if (!isAbsolute(raw)) {
+      missing = true;
+      checkedPath ??= raw;
+      pushIssue({
+        path: raw,
+        reason: "is not an absolute path to a hook binary, so its ownership cannot be verified",
+      });
+      continue;
+    }
+
+    const staged = hookPathChain(raw, root);
+    const live = hookPathChain(raw, "/");
+
+    // Prefer the copy under --root when it exists (image builds). Otherwise
+    // check the path as it will run on the machine (policy-file staging and
+    // the default "this binary" path). A symlink into a user-writable tree
+    // is resolved and inspected; parents are not walked above the staging root
+    // when the file we checked lives there.
+    const stagedResolved = realpath(staged.file);
+    const liveResolved = root === "/" ? stagedResolved : realpath(live.file);
+    const file = stagedResolved ?? liveResolved;
+    if (!file) {
+      missing = true;
+      checkedPath ??= staged.file;
+      continue;
+    }
+    if (checkedPaths.includes(file)) continue;
+    checkedPaths.push(file);
+    checkedPath ??= file;
+
+    const checkedStaged = stagedResolved !== null && (file === staged.file || file.startsWith(`${staged.stop}/`));
+    const parents = hookPathChain(file, checkedStaged ? root : "/").parents;
+
+    const fileId = stat(file);
+    if (!fileId) {
+      missing = true;
+      continue;
+    }
+
+    for (const issue of binaryIssues(file, fileId, opts.platform)) {
+      pushIssue(issue);
+    }
+    for (const dir of parents) {
+      const id = stat(dir);
+      if (!id) continue;
+      const issue = parentIssue(dir, id, opts.platform);
+      if (issue) pushIssue(issue);
+    }
   }
 
-  const issues = [...binaryIssues(file, fileId, opts.platform)];
-  for (const dir of parents) {
-    const id = stat(dir);
-    if (!id) continue;
-    const issue = parentIssue(dir, id, opts.platform);
-    if (issue) issues.push(issue);
+  return { checkedPath, missing, issues };
+}
+
+export interface HookNodePinningCheck {
+  entries: number;
+  unpinned: number;
+  missingNode: number;
+  abiMismatch: number;
+  missingNodePaths: string[];
+  mismatchedNodes: Array<{ path: string; abi: string }>;
+}
+
+export interface InspectHookNodePinningOptions {
+  currentAbi?: string;
+  pathExists?: (path: string) => boolean;
+  probeNodeAbi?: (nodePath: string) => string | null;
+}
+
+function defaultProbeNodeAbi(nodePath: string): string | null {
+  try {
+    const out = execFileSync(nodePath, ["-p", "process.versions.modules"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return /^\d+$/.test(out) ? out : null;
+  } catch {
+    return null;
   }
-  return { checkedPath: file, missing: false, issues };
+}
+
+export function inspectHookNodePinning(
+  commands: string[],
+  opts: InspectHookNodePinningOptions = {},
+): HookNodePinningCheck {
+  const currentAbi = opts.currentAbi ?? process.versions.modules;
+  const pathExists = opts.pathExists ?? existsSync;
+  const probe = opts.probeNodeAbi ?? defaultProbeNodeAbi;
+  const abiCache = new Map<string, string | null>();
+  const missingSet = new Set<string>();
+  const mismatchedMap = new Map<string, string>();
+  let unpinned = 0;
+  let missingNode = 0;
+  let abiMismatch = 0;
+
+  for (const cmd of commands) {
+    const paths = hookCommandBinaryPaths(cmd);
+    if (paths.length === 0) continue;
+    const first = paths[0]!;
+    if (isNodeExecutable(first)) {
+      if (!isAbsolute(first)) continue;
+      if (!pathExists(first)) {
+        missingNode += 1;
+        missingSet.add(first);
+        continue;
+      }
+      let abi = abiCache.get(first);
+      if (abi === undefined) {
+        abi = probe(first);
+        abiCache.set(first, abi);
+      }
+      if (abi !== null && abi !== currentAbi) {
+        abiMismatch += 1;
+        mismatchedMap.set(first, abi);
+      }
+      continue;
+    }
+    if (isJsEntrypoint(first)) {
+      unpinned += 1;
+    }
+  }
+
+  return {
+    entries: commands.length,
+    unpinned,
+    missingNode,
+    abiMismatch,
+    missingNodePaths: [...missingSet],
+    mismatchedNodes: [...mismatchedMap.entries()].map(([path, abi]) => ({ path, abi })),
+  };
 }
 
 export function formatHookPathIssues(issues: HookPathIssue[]): string {

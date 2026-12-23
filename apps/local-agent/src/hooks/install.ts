@@ -1,5 +1,5 @@
 import { readFileSync, writeFileSync, existsSync, copyFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { claudeSettingsPath } from "../paths.js";
 import { buildHookInvocation, isScrubbedHookCommand } from "./hook-command.js";
 import {
@@ -95,6 +95,14 @@ export function quotePath(p: string): string {
   // newlines, which would split or expand if left unquoted. A single
   // quote in the path is escaped as '\''.
   return "'" + p.replace(/'/g, "'\\''") + "'";
+}
+
+/** Pin the current Node runtime ahead of a JS hook entrypoint so PATH Node cannot change the ABI. */
+export function pinNodePrefix(scriptPath: string, nodePath: string = process.execPath): string {
+  if (nodePath && isAbsolute(nodePath)) {
+    return `${quotePath(nodePath)} ${quotePath(scriptPath)}`;
+  }
+  return quotePath(scriptPath);
 }
 
 
@@ -242,5 +250,24 @@ export function inspectClaudeHookScrub(
     return { entries, unscrubbed };
   } catch {
     return { entries: 0, unscrubbed: 0 };
+  }
+}
+
+export function listClaudeHookCommands(settingsPath: string = claudeSettingsPath()): string[] {
+  if (!existsSync(settingsPath)) return [];
+  try {
+    const settings = readSettings(settingsPath);
+    const out: string[] = [];
+    for (const groups of Object.values(settings.hooks ?? {})) {
+      for (const g of groups ?? []) {
+        if (g.__agentreel !== CLAUDE_HOOK_MARKER) continue;
+        for (const h of g.hooks ?? []) {
+          if (typeof h.command === "string") out.push(h.command);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
   }
 }

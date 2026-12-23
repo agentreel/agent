@@ -59,6 +59,8 @@ export interface IngestResponse {
   events_written?: number;
   error?: string;
   reason?: string;
+  field?: string;
+  issue?: string;
   message?: string;
   /** Sessions the server refused (e.g. over the plan's active-session limit). */
   rejected_sessions?: Array<{ id: string; reason: string }>;
@@ -241,7 +243,8 @@ async function postIngestOnce(
       throw err;
     }
     if (!res.ok || !data?.ok) {
-      const reason = data?.reason ? ` (${data.reason})` : "";
+      const detail = [data?.reason, data?.field].filter(Boolean).join(": ");
+      const reason = detail ? ` (${detail})` : "";
       const tag = data?.error ?? `http-${res.status}`;
       const e = new IngestError(`${tag}${reason}`, res.status, data);
       e.retryAfterMs = retryAfterMs(res);

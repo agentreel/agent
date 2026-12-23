@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import {
   DARWIN_ADMIN_GID,
   hookCommandBinaryPath,
+  hookCommandBinaryPaths,
   hookPathChain,
   hookPathRefusalMessage,
   inspectHookCommandPath,
@@ -197,13 +198,44 @@ describe("inspectHookCommandPath", () => {
       ),
     ).toBe("/usr/local/bin/agentreel");
   });
+  it("extracts both node and script paths from pinned hook commands including spaces", () => {
+    const node = "/opt/my node/bin/node";
+    const cli = "/opt/my agent/dist/cli.js";
+    const cmd = buildHookCommand(`${quotePath(node)} ${quotePath(cli)}`, "cursor-hook", "beforeShellExecution", "linux");
+    expect(hookCommandBinaryPaths(cmd)).toEqual([node, cli]);
+    expect(hookCommandBinaryPath(cmd)).toBe(node);
+
+    const rootNodeUserCli: Record<string, PathIdentity> = {
+      ...chainEntries(node, ROOT_FILE, ROOT_DIR),
+      ...chainEntries(cli, USER_FILE, ROOT_DIR),
+    };
+    const res1 = inspect(rootNodeUserCli, cmd);
+    expect(res1.issues.some((i) => i.path === cli && i.reason.includes("not owned by root"))).toBe(true);
+
+    const userNodeRootCli: Record<string, PathIdentity> = {
+      ...chainEntries(node, USER_FILE, ROOT_DIR),
+      ...chainEntries(cli, ROOT_FILE, ROOT_DIR),
+    };
+    const res2 = inspect(userNodeRootCli, cmd);
+    expect(res2.issues.some((i) => i.path === node && i.reason.includes("not owned by root"))).toBe(true);
+
+    const bothRoot: Record<string, PathIdentity> = {
+      ...chainEntries(node, ROOT_FILE, ROOT_DIR),
+      ...chainEntries(cli, ROOT_FILE, ROOT_DIR),
+    };
+    expect(inspect(bothRoot, cmd).issues).toEqual([]);
+  });
 });
 
 describe("agentreel managed install hook-path guard", () => {
   const defaultCommand = defaultHookCommand();
-  const defaultBin = hookCommandBinaryPath(defaultCommand) ?? defaultCommand;
+  const defaultPaths = hookCommandBinaryPaths(defaultCommand);
+  const defaultBin = defaultPaths[0] ?? defaultCommand;
 
-  const safe = chainEntries(defaultBin, ROOT_FILE, ROOT_DIR);
+  const safe: Record<string, PathIdentity> = Object.assign(
+    {},
+    ...defaultPaths.map((p) => chainEntries(p, ROOT_FILE, ROOT_DIR)),
+  );
 
   function run(
     cli: Record<string, unknown>,

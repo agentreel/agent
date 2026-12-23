@@ -15,10 +15,20 @@ import {
   inspectCursorHookScrub,
   inspectCursorPreExecHooks,
   inspectSystemCursorHooks,
+  listCursorHookCommands,
   systemCursorHooksPath,
   type SystemCursorHooksState,
 } from "../cursor/hooks-install.js";
-import { inspectClaudeHookScrub, inspectClaudePreExecHook } from "../hooks/install.js";
+import {
+  inspectClaudeHookScrub,
+  inspectClaudePreExecHook,
+  listClaudeHookCommands,
+} from "../hooks/install.js";
+import {
+  inspectHookNodePinning,
+  type HookNodePinningCheck,
+  type InspectHookNodePinningOptions,
+} from "../managed/hook-path.js";
 import {
   claudeSettingsPath,
   cursorHooksPath,
@@ -66,6 +76,7 @@ export interface DoctorInspectOptions {
   config?: AgentConfig;
   now?: number;
   env?: NodeJS.ProcessEnv;
+  nodePinningOpts?: InspectHookNodePinningOptions;
 }
 
 export interface DoctorReport {
@@ -97,6 +108,11 @@ export interface DoctorReport {
   hookScrub: {
     claude: { entries: number; unscrubbed: number };
     cursor: { entries: number; unscrubbed: number };
+    needsMigration: boolean;
+  };
+  hookNodePinning: {
+    claude: HookNodePinningCheck;
+    cursor: HookNodePinningCheck;
     needsMigration: boolean;
   };
   heartbeat: { enabled: boolean; reason: HeartbeatReason; text: string };
@@ -221,6 +237,25 @@ export function inspectDoctorState(opts: DoctorInspectOptions = {}): DoctorRepor
     ? { entries: 0, unscrubbed: 0 }
     : inspectCursorHookScrub(opts.cursorHooksPath ?? cursorHooksPath());
 
+  const claudeCommands = listClaudeHookCommands(opts.claudeSettingsPath ?? claudeSettingsPath());
+  const cursorCommands =
+    cursorManaged && managedState === "unreadable"
+      ? []
+      : listCursorHookCommands(
+          cursorManaged && managedState === "owned"
+            ? managedPath
+            : (opts.cursorHooksPath ?? cursorHooksPath()),
+        );
+  const pinClaude = inspectHookNodePinning(claudeCommands, opts.nodePinningOpts);
+  const pinCursor = inspectHookNodePinning(cursorCommands, opts.nodePinningOpts);
+  const pinNeedsMigration =
+    pinClaude.unpinned > 0 ||
+    pinClaude.missingNode > 0 ||
+    pinClaude.abiMismatch > 0 ||
+    pinCursor.unpinned > 0 ||
+    pinCursor.missingNode > 0 ||
+    pinCursor.abiMismatch > 0;
+
   const orgLinked =
     (typeof cfg.orgSlug === "string" && cfg.orgSlug.length > 0) ||
     (loaded.source === "server_cache" && getPolicyOrgId(policy) !== null);
@@ -250,6 +285,11 @@ export function inspectDoctorState(opts: DoctorInspectOptions = {}): DoctorRepor
       claude: scrubClaude,
       cursor: scrubCursor,
       needsMigration: scrubClaude.unscrubbed > 0 || scrubCursor.unscrubbed > 0,
+    },
+    hookNodePinning: {
+      claude: pinClaude,
+      cursor: pinCursor,
+      needsMigration: pinNeedsMigration,
     },
     claude: {
       ...claudeRaw,
@@ -415,6 +455,58 @@ export function formatDoctorReport(report: DoctorReport): string {
         `  warning:        installed hook commands for ${hosts.join(", ")} do not drop NODE_OPTIONS before Node starts, so a preload in NODE_OPTIONS can still run first. Run \`npx @agentreel/agent init\` to rewrite them.`,
       ),
     );
+  }
+
+  if (report.hookNodePinning.needsMigration) {
+    const fixCmd = report.cursor.managed
+      ? "`npx @agentreel/agent init` (or `sudo agentreel managed install` for managed Cursor hooks)"
+      : "`npx @agentreel/agent init`";
+    const unpinnedHosts: string[] = [];
+    if (report.hookNodePinning.claude.unpinned > 0) {
+      unpinnedHosts.push(`claude (${report.hookNodePinning.claude.unpinned} of ${report.hookNodePinning.claude.entries})`);
+    }
+    if (report.hookNodePinning.cursor.unpinned > 0) {
+      unpinnedHosts.push(`cursor (${report.hookNodePinning.cursor.unpinned} of ${report.hookNodePinning.cursor.entries})`);
+    }
+    if (unpinnedHosts.length > 0) {
+      lines.push(
+        "",
+        pc.yellow(
+          `  warning:        installed hook commands for ${unpinnedHosts.join(", ")} do not pin a Node binary and can crash on a better-sqlite3 ABI mismatch under Cursor's or Claude's bundled Node. Run ${fixCmd} to pin them.`,
+        ),
+      );
+    }
+    const missingPaths = [
+      ...new Set([
+        ...report.hookNodePinning.claude.missingNodePaths,
+        ...report.hookNodePinning.cursor.missingNodePaths,
+      ]),
+    ];
+    if (missingPaths.length > 0) {
+      lines.push(
+        "",
+        pc.yellow(
+          `  warning:        pinned Node binary not found (${missingPaths.join(", ")}). Run ${fixCmd} to update hook commands.`,
+        ),
+      );
+    }
+    const mismatched = [
+      ...new Map(
+        [
+          ...report.hookNodePinning.claude.mismatchedNodes,
+          ...report.hookNodePinning.cursor.mismatchedNodes,
+        ].map((m) => [m.path, m.abi]),
+      ).entries(),
+    ];
+    if (mismatched.length > 0) {
+      const desc = mismatched.map(([p, abi]) => `${p} (ABI ${abi})`).join(", ");
+      lines.push(
+        "",
+        pc.yellow(
+          `  warning:        pinned Node binary ABI mismatch (${desc} vs current ABI ${process.versions.modules}). Run ${fixCmd} to update hook commands.`,
+        ),
+      );
+    }
   }
 
   return lines.join("\n");

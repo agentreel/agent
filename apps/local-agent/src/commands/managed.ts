@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import pc from "picocolors";
-import { quotePath } from "../hooks/install.js";
+import { pinNodePrefix } from "../hooks/install.js";
 import { HookCommandOverrideError, normalizeHookCommandOverride } from "../hooks/normalize-hook-command.js";
 import {
   applyManagedInstall,
@@ -120,7 +120,7 @@ export function defaultHookCommand(): string {
       "agentreel is running from an npx cache, which the agent can overwrite. Install it as root (sudo npm i -g @agentreel/agent) or pass --hook-command <absolute path to a root-owned agentreel>.",
     );
   }
-  return quotePath(real);
+  return pinNodePrefix(real);
 }
 
 function parsePlatform(value: string | undefined): ManagedPlatform {

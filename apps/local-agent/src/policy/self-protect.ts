@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { systemCursorHooksPath } from "../cursor/hooks-install.js";
-import { hookCommandBinaryPath } from "../managed/hook-path.js";
+import { hookCommandBinaryPaths } from "../managed/hook-path.js";
 import { stripHookScrubWrapper } from "../hooks/hook-command.js";
 import { claudeSettingsPath, cursorHooksPath } from "../paths.js";
 import { hasDisallowedNodeOptions } from "./node-options.js";
@@ -221,8 +221,9 @@ function hookBinariesFromConfig(): string[] {
       const commands: string[] = [];
       collectCommandStrings(JSON.parse(raw) as unknown, commands);
       for (const cmd of commands) {
-        const bin = hookCommandBinaryPath(stripHookScrubWrapper(cmd));
-        if (bin) out.push(bin);
+        for (const bin of hookCommandBinaryPaths(stripHookScrubWrapper(cmd))) {
+          out.push(bin);
+        }
       }
     } catch {
       // Unreadable or invalid: ignore this file.
