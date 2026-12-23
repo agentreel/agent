@@ -89,6 +89,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `better-sqlite3` stays on `^12.11.1`. That is what pulls in the deprecated `prebuild-install@7.1.3` install helper. `better-sqlite3@13` and `node:sqlite` both require Node 22+, and this package still supports Node 20 (engines and CI). The deprecation is not a vulnerability. A Node 22+ migration can drop the native addon later.
 
+## 0.2.9 - 2026-12-23
+
+### Action required
+After you upgrade, re-run `agentreel init`. If you use a managed install, run `sudo agentreel managed install` again. That rewrites Claude Code and Cursor hook commands so they pin the Node binary used at install time. Existing hooks keep invoking `dist/cli.js` through `#!/usr/bin/env node` until you re-run those commands, and can crash `better-sqlite3` when Cursor or Claude starts them under a different Node ABI. `agentreel doctor` warns if hooks still need updating.
+
+### Fixed
+- Hook commands written by `agentreel init` and `agentreel managed install` now pin `process.execPath` ahead of `dist/cli.js`, so Cursor Agent CLI or Worker bundled Node cannot load a `better-sqlite3` native addon built for a different ABI ([#81](https://github.com/agentreel/agent/pull/81)). Custom `AGENTREEL_HOOK_COMMAND` / `--hook-command` values and `npx -y` prefixes are unchanged.
+- `agentreel doctor` warns when installed hooks are unpinned, point at a missing Node binary, or pin a Node whose ABI does not match the current runtime.
+- Self-protect and managed hook-path checks cover both the pinned Node binary and the `cli.js` script.
+- Ingest `400` responses now include the server `reason` and `field` in the error message when present.
+
 ## 0.2.8 - 2026-12-09
 
 ### Fixed
@@ -265,7 +276,11 @@ Blocking for organization policies (enforce mode) is not yet turned on for Agent
 
 - Initial `@agentreel/agent` release: local SQLite buffer, Claude Code hooks, Cursor history watcher, secret scrubbing, push and status commands, and MIT-licensed npm package.
 
-[Unreleased]: https://github.com/agentreel/agent/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/agentreel/agent/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/agentreel/agent/compare/v0.2.8...v0.2.9
+[0.2.8]: https://github.com/agentreel/agent/compare/v0.2.7...v0.2.8
+[0.2.7]: https://github.com/agentreel/agent/compare/v0.2.6...v0.2.7
+[0.2.6]: https://github.com/agentreel/agent/compare/v0.2.4...v0.2.6
 [0.2.4]: https://github.com/agentreel/agent/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/agentreel/agent/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/agentreel/agent/compare/v0.2.1...v0.2.2
