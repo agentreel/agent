@@ -36,6 +36,7 @@ import {
 import { readStdin } from "../util/stdin.js";
 import { claudeDenyForEvent, formatClaudePreToolUseDeny } from "./claude-deny.js";
 import { applyIgnoreRules } from "./ignore-payload.js";
+import { applySecretFileSkip } from "../capture/secret-skip.js";
 import {
   enforceHookEnvNodeOptions,
   runtimeSelf005Message,
@@ -197,7 +198,7 @@ export async function handleClaudeHookInput(
         logError(err);
       }
 
-      const safePayload = scrubAny(applyIgnoreRules(input as never) as typeof input);
+      const safePayload = scrubAny(applySecretFileSkip(applyIgnoreRules(input as never) as never) as typeof input);
       const event: AgentEvent = {
         id: nanoid(),
         sessionId,

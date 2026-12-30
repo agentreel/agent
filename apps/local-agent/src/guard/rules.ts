@@ -1,3 +1,4 @@
+import { isSecretFileResolved } from "./secret-paths.js";
 import type { Rule } from "./types.js";
 import {
   hasCurlPipeShell,
@@ -538,31 +539,7 @@ export const RULES: Rule[] = [
         ].filter((v): v is string => typeof v === "string" && v.length > 0);
         if (candidates.length === 0) return false;
 
-        return candidates.some((fp) => {
-          const normalized = fp.replace(/\\/g, "/");
-          if (/(^|\/)\.env(?:\.(?:example|sample|template|dist))$/i.test(normalized)) {
-            return false;
-          }
-          if (/(^|\/)\.env(?:\.[^/]+)?$/i.test(normalized)) return true;
-          if (/(^|\/)\.aws\/(credentials|config)$/i.test(normalized)) return true;
-          if (/(^|\/)\.ssh\/(id_[^/]+|config|authorized_keys)$/i.test(normalized)) return true;
-          if (/(^|\/)\.gnupg\//i.test(normalized)) return true;
-          if (/(^|\/)\.(netrc|npmrc|pypirc)$/i.test(normalized)) return true;
-          if (/(^|\/)\.(kube\/config|docker\/config\.json)$/i.test(normalized)) return true;
-          if (/\.(pem|ppk|p12|pfx)$/i.test(normalized)) return true;
-          if (/(^|\/)(credentials\.json|service-account[^/]*\.json)$/i.test(normalized)) {
-            return true;
-          }
-          if (
-            /(^|\/)[^/]*prod[^/]*(credential|secret|token|key)[^/]*(\.(json|ya?ml|toml|ini|conf|env|txt|key))?$/i.test(
-              normalized,
-            ) &&
-            !/\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|md)$/i.test(normalized)
-          ) {
-            return true;
-          }
-          return false;
-        });
+        return candidates.some((fp) => isSecretFileResolved(fp, { cwd: ctx.cwd }));
       },
     },
   },

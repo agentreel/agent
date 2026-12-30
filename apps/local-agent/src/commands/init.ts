@@ -12,8 +12,10 @@ import { ensureAgentreelDir } from "../paths.js";
 import { loadEffectivePolicy } from "../policy/cache.js";
 import { fetchPolicy } from "../policy/fetch.js";
 import { computePreExecTimeoutS } from "../policy/types.js";
-
-const PACKAGE_NAME = "@agentreel/agent";
+import { daemonLogPath } from "../paths.js";
+import { checkForUpdate, UPGRADE_COMMAND, type UpdateStatus } from "../update-check.js";
+import { PACKAGE_NAME, VERSION } from "../version.js";
+import { runningDaemonPid, startDaemonDetached, type StartDaemonResult } from "./daemon.js";
 
 interface ResolvedBinary {
   absolutePath: string;
@@ -62,10 +64,48 @@ export interface InitOptions {
   systemCursorHooksPath?: string;
   cachePath?: string;
   guardConfigPath?: string;
+  /** commander maps --no-daemon to daemon:false. Default: start it when linked. */
+  daemon?: boolean;
+  deps?: InitDeps;
+}
+
+export interface InitDeps {
+  checkForUpdate?: (current: string) => Promise<UpdateStatus>;
+  runningDaemonPid?: () => number | null;
+  startDaemon?: () => StartDaemonResult;
+  version?: string;
+}
+
+/** One line about the running version, and a loud one when npm has a newer release. */
+export function printVersionStatus(version: string, status: UpdateStatus): void {
+  if (status.kind === "outdated") {
+    console.log(
+      pc.yellow(pc.bold("!")) +
+        pc.yellow(pc.bold(` agentreel ${version} is older than the latest release, ${status.latest}.`)),
+    );
+    console.log(pc.yellow("  Older copies can skip hooks (for example Cursor). Upgrade, then run init again:"));
+    console.log("  " + pc.cyan(UPGRADE_COMMAND) + pc.dim("  then  ") + pc.cyan("agentreel init"));
+  } else if (status.kind === "unknown") {
+    console.log(pc.dim(`  (could not check npm for a newer release: ${status.reason})`));
+  }
+}
+
+function printCursorNotInstalled(reason: string, fix: string): void {
+  console.log();
+  console.log(pc.red(pc.bold("✗ Cursor hooks NOT installed: ")) + pc.red(reason));
+  console.log(pc.red("  Cursor sessions (the editor and the agent CLI) will not be recorded on this machine."));
+  console.log("  " + pc.dim("Fix: ") + pc.cyan(fix));
+  console.log();
 }
 
 export async function initCommand(opts: InitOptions = {}): Promise<void> {
   ensureAgentreelDir();
+  const deps = opts.deps ?? {};
+  const version = deps.version ?? VERSION;
+  // Fail open: the check has its own timeout and never throws.
+  const updateStatus = await (deps.checkForUpdate ?? ((v: string) => checkForUpdate(v)))(version).catch(
+    (): UpdateStatus => ({ kind: "unknown", current: version, reason: "check failed" }),
+  );
 
   // Touch the DB so the file exists and migrations run.
   getDb();
@@ -94,13 +134,18 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
           settingsPath: opts.claudeSettingsPath,
           preExecTimeoutS,
         });
-  const cursor =
-    opts.cursor === false
-      ? null
-      : installCursorHooks(prefix, opts.cursorHooksPath, {
-          preExecTimeoutS,
-          ...(opts.systemCursorHooksPath ? { systemHooksPath: opts.systemCursorHooksPath } : {}),
-        });
+  let cursorError: string | null = null;
+  let cursor: ReturnType<typeof installCursorHooks> | null = null;
+  if (opts.cursor !== false) {
+    try {
+      cursor = installCursorHooks(prefix, opts.cursorHooksPath, {
+        preExecTimeoutS,
+        ...(opts.systemCursorHooksPath ? { systemHooksPath: opts.systemCursorHooksPath } : {}),
+      });
+    } catch (err) {
+      cursorError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   const cursorInstalled = cursor && !cursor.skipped && !cursor.refused ? cursor : null;
   if (result || cursorInstalled) {
@@ -112,6 +157,9 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
   }
 
   console.log(pc.bold(pc.cyan("\n  AgentReel  ")) + pc.dim("Loom for AI coding sessions\n"));
+  console.log(pc.dim("  ") + `agentreel ${version}` + pc.dim(` (${PACKAGE_NAME})`));
+  printVersionStatus(version, updateStatus);
+  console.log();
   console.log(pc.green("✓") + " Created ~/.agentreel/sessions.db");
   console.log(pc.green("✓") + " Wrote ~/.agentreel/config.json");
   if (result) {
@@ -128,7 +176,7 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
     );
     if (cursor.warning) console.log(pc.yellow("!") + ` ${cursor.warning}`);
   } else if (cursor && cursor.refused === true) {
-    console.log(pc.yellow("!") + ` ${cursor.warning}`);
+    printCursorNotInstalled(cursor.warning, "fix or remove ~/.cursor/hooks.json, then run agentreel init");
   } else if (cursor) {
     console.log(
       pc.green("✓") +
@@ -136,6 +184,11 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
         pc.dim(" (commands, tool calls, MCP, edits, prompts)"),
     );
     if (cursor.backup) console.log(pc.dim(`  (backup: ${cursor.backup})`));
+  }
+  if (opts.cursor === false) {
+    printCursorNotInstalled("skipped by --no-cursor", "agentreel init");
+  } else if (cursorError) {
+    printCursorNotInstalled(cursorError, "agentreel doctor, then agentreel init");
   }
   console.log();
   console.log(pc.dim("  Hook commands: ") + pc.dim(`${prefix} hook <Event>` + (cursorInstalled ? `, ${prefix} cursor-hook <event>` : "")));
@@ -154,21 +207,39 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
     console.log(pc.bold("Next steps:"));
     console.log(
       "  " + pc.dim("1.") + " " + pc.cyan("agentreel link <key>") +
-        pc.dim("   — get a key from https://agentreel.dev/dashboard/settings"),
+        pc.dim("   (get a key from https://agentreel.dev/dashboard/settings)"),
     );
     console.log(
       "  " + pc.dim("2.") + " " + pc.cyan("agentreel daemon --detach") +
-        pc.dim("  — start the background uploader"),
+        pc.dim("  (start the background uploader; init starts it for you once linked)"),
     );
     console.log(
       "  " + pc.dim("3.") + " open Claude Code or Cursor and work as normal.",
     );
+  } else if (opts.daemon === false) {
+    console.log(pc.yellow("!") + " Uploader not started (--no-daemon). Nothing reaches your workspace until you run:");
+    console.log("  " + pc.cyan("agentreel daemon --detach"));
   } else {
-    console.log(pc.bold("Next:"));
-    console.log(
-      "  " + pc.cyan("agentreel daemon --detach") +
-        pc.dim("  — start the background uploader (already linked)"),
-    );
+    const running = (deps.runningDaemonPid ?? runningDaemonPid)();
+    if (running) {
+      console.log(pc.green("●") + ` Uploader already running (pid ${running})`);
+    } else {
+      try {
+        const r = (deps.startDaemon ?? (() => startDaemonDetached()))();
+        if (r.started) {
+          console.log(pc.green("●") + ` Started the background uploader (pid ${r.pid ?? "?"})` + pc.dim(`, log: ${daemonLogPath()}`));
+          console.log(pc.dim("  stop it with ") + pc.cyan("agentreel stop"));
+        } else {
+          console.log(pc.green("●") + ` Uploader already running (pid ${r.pid})`);
+        }
+      } catch (err) {
+        console.log(
+          pc.yellow("!") +
+            ` Could not start the uploader (${err instanceof Error ? err.message : String(err)}). Run: ` +
+            pc.cyan("agentreel daemon --detach"),
+        );
+      }
+    }
   }
   console.log(
     "\n" + pc.dim("Anything: ") + pc.cyan("agentreel status") + pc.dim(" shows queue, last sync, last error."),

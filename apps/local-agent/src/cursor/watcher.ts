@@ -12,6 +12,7 @@ import {
 import { computeDiff, type DiffHunk } from "./diff.js";
 import { isIgnored } from "../redact/ignore.js";
 import { scrubString } from "../redact/scrubber.js";
+import { isSecretFileResolved } from "../guard/secret-paths.js";
 
 export interface SnapshotEvent {
   filePath: string;
@@ -105,6 +106,9 @@ async function processSnapshot(
 ): Promise<void> {
   const filePath = resourceToPath(ctx.resource);
   if (!filePath) return;
+
+  // Skip credential files before reading any snapshot bytes.
+  if (isSecretFileResolved(filePath, { cwd: findWorkspaceRoot(filePath) ?? undefined })) return;
 
   // Skip files inside common dependency / build dirs — high noise, low value.
   if (NOISY_PATH.test(filePath)) return;
