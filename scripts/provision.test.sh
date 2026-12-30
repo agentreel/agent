@@ -4,27 +4,54 @@
 # no writes outside a per-test temp dir.
 #
 # Strategy: PATH is replaced by a stub dir containing
-#   - fake `node`   (answers --version; dispatches */cli.js to fake-agentreel)
+#   - fake `node`   (answers --version; dispatches */cli.js to fake-agentreel;
+#                    marks bundle-vs-global CLI via CLI_KIND so a test can make
+#                    the bundle report a different version than the global CLI)
 #   - fake `npm`    (logs every call; `root -g` -> $STUB_NPM_ROOT;
 #                    `install -g [--prefix DIR] SPEC` materializes a fake
-#                    package tree under the stub root / DIR)
+#                    package tree under the stub root / DIR; FAKE_BUNDLE_FAIL
+#                    simulates a bundle-install failure)
 #   - `fake-agentreel` (simulates the CLI: --version, managed install (writes
 #                    fake policy files under the staging root ONLY, sandbox-
-#                    guarded), doctor, link (echoes a truncated key like the
-#                    real CLI does, so masking can be asserted))
-#   - fake `sudo`   (execs its arguments; fakes chown; handles `-n true`)
-#   - symlinks to the real uname/id/sed/cat so the script's basic utilities
-#     work with a stub-only PATH (real sudo/node/npm stay invisible).
+#                    guarded), doctor (FAKE_DOCTOR_FAIL), link — reads the key
+#                    from STDIN when given no positional arg, like the real
+#                    CLI's hidden-prompt fallback, and records WHICH path the
+#                    key arrived on so tests can assert it never used argv)
+#   - fake `sudo`   (logs every argv so tests can assert `-n` is always used
+#                    and the org key never appears; fakes chown; `-n true`
+#                    succeeds unless FAKE_SUDO_PROBE_FAIL=1 simulates a
+#                    password requirement; everything else execs as current user)
+#   - symlinks to the real uname/id/sed/cat/stat/find/dirname/mkdir/chmod so
+#     the script's utilities work with a stub-only PATH (real sudo/node/npm
+#     stay invisible).
+#
+# Security assertions (from the Phase 0 security review):
+#   - the org key NEVER appears in any stub's argv log (P0-2)
+#   - no stub ever inherits AGENTREEL_API_KEY in its environment (P0-2)
+#   - `bash -x` and the ERR trap cannot leak the key (P0-2)
+#   - a group/world-writable node/npm chain is refused unless
+#     --allow-writable-hook (P1-1); sudo without a working `-n` probe is never
+#     trusted and priv() always uses `sudo -n` (P1-8)
+#   - bundle trees are mode-checked; a tampered/drifted bundle is reinstalled
+#     or refused (P1-2)
+#   - dry-run makes exactly one npm call (`root -g`) and never links (P2-1)
+#   - SCRIPT_VERSION stays aligned with apps/local-agent/package.json
 #
 # Run: bash scripts/provision.test.sh   (or: pnpm test:provision)
 # =============================================================================
 set -euo pipefail
+# Deterministic stub/install file modes regardless of the caller's umask
+# (the trust-anchor checks read modes off the real filesystem).
+umask 022
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PROVISION="$REPO_ROOT/scripts/provision.sh"
 # Absolute bash path: run_provision swaps PATH to the stub dir, so `env`
 # could not resolve a bare `bash` command otherwise.
 REAL_BASH="$(command -v bash)"
+# The fake org key used across the security tests (allowlisted in .gitleaks.toml
+# for the generic-api-key rule — it is a fake, and its absence is asserted).
+FAKE_KEY="ar_live_SECRETTEST9999xyz"
 
 PASS=0
 FAIL=0
@@ -54,22 +81,41 @@ make_stubs() {
   ln -s "$(command -v id)" "$T/stubs/id"
   ln -s "$(command -v sed)" "$T/stubs/sed"
   ln -s "$(command -v cat)" "$T/stubs/cat"
+  # Utilities the script's trust-anchor / mode checks invoke (PATH is
+  # stub-only in tests).
+  ln -s "$(command -v stat)" "$T/stubs/stat"
+  ln -s "$(command -v find)" "$T/stubs/find"
+  ln -s "$(command -v dirname)" "$T/stubs/dirname"
   # Utilities the stubs themselves invoke (PATH is stub-only in tests).
+  # NOTE: no `true` symlink — `true` is a bash builtin, so `command -v true`
+  # yields the name, not a path. The fake sudo handles `-n true` explicitly.
   ln -s "$(command -v mkdir)" "$T/stubs/mkdir"
   ln -s "$(command -v chmod)" "$T/stubs/chmod"
-  ln -s /bin/true "$T/stubs/true"
 
   cat > "$T/stubs/node" <<'STUB'
 #!/bin/bash
-# fake node: version probe + dispatch cli.js invocations to fake-agentreel
+# fake node: version probe + dispatch cli.js invocations to fake-agentreel.
+# Logs every argv (so tests can assert the org key never appears there) and
+# records an env-leak marker if AGENTREEL_API_KEY was inherited.
+if [[ -n "${AGENTREEL_API_KEY:-}" ]]; then
+  printf 'env-leak: node inherited AGENTREEL_API_KEY\n' >> "${STUB_LOG:-/dev/null}"
+fi
+printf 'node %s\n' "$*" >> "${STUB_LOG:-/dev/null}"
 if [[ "${1:-}" == "--version" ]]; then
   echo "${FAKE_NODE_VERSION:-v20.18.0}"
   exit 0
 fi
 script="${1:-}"
 shift || true
+# A cli.js under the staged bundle prefix is the "bundle" copy; any other
+# cli.js is the npm-global copy. Tests use CLI_KIND to answer --version
+# differently per copy (e.g. simulate a drifted bundle version).
+kind="global"
+if [[ -n "${STUB_BUNDLE_PREFIX:-}" && "$script" == "$STUB_BUNDLE_PREFIX"/* ]]; then
+  kind="bundle"
+fi
 case "$script" in
-  */cli.js) exec "$STUB_BIN/fake-agentreel" "$@" ;;
+  */cli.js) CLI_KIND="$kind" exec "$STUB_BIN/fake-agentreel" "$@" ;;
   *) echo "fake-node: unsupported invocation: $script" >&2; exit 1 ;;
 esac
 STUB
@@ -78,6 +124,9 @@ STUB
 #!/bin/bash
 set -e
 # fake npm: log calls, answer `root -g`, materialize fake installs
+if [[ -n "${AGENTREEL_API_KEY:-}" ]]; then
+  printf 'env-leak: npm inherited AGENTREEL_API_KEY\n' >> "${STUB_LOG:-/dev/null}"
+fi
 { printf 'npm %s\n' "$*"; } >> "${STUB_LOG:-/dev/null}"
 prefix=""
 args=("$@")
@@ -95,6 +144,10 @@ case "$cmd" in
     echo "${STUB_NPM_ROOT:-/stub/npm-root}"
     ;;
   install)
+    if [[ -n "$prefix" && "${FAKE_BUNDLE_FAIL:-0}" == "1" ]]; then
+      echo "fake-npm: simulated bundle install failure" >&2
+      exit 1
+    fi
     spec="${args[${#args[@]}-1]:-}"
     name="${spec%@*}"
     if [[ -n "$prefix" ]]; then
@@ -120,11 +173,18 @@ STUB
 set -e
 # fake agentreel CLI. Sandbox guard: policy files are only ever written
 # under $STUB_SANDBOX (via --root or $FAKE_STAGE_ROOT).
+if [[ -n "${AGENTREEL_API_KEY:-}" ]]; then
+  printf 'env-leak: fake-agentreel inherited AGENTREEL_API_KEY\n' >> "${STUB_LOG:-/dev/null}"
+fi
 log_call() { printf '%s\n' "$*" >> "${STUB_LOG:-/dev/null}"; }
 cmd="${1:-}"
 case "$cmd" in
   --version)
-    echo "${FAKE_CLI_VERSION:-0.2.10}"
+    if [[ "${CLI_KIND:-}" == "bundle" && -n "${FAKE_BUNDLE_VERSION:-}" ]]; then
+      echo "$FAKE_BUNDLE_VERSION"
+    else
+      echo "${FAKE_CLI_VERSION:-0.2.10}"
+    fi
     exit 0
     ;;
   managed)
@@ -166,12 +226,32 @@ case "$cmd" in
     ;;
   doctor)
     log_call "doctor $*"
+    if [[ "${FAKE_DOCTOR_FAIL:-0}" == "1" ]]; then
+      echo "doctor (fake): something looks off (simulated)" >&2
+      exit 1
+    fi
     echo "doctor (fake): hooks ok, policy cache ok"
     exit 0
     ;;
   link)
-    key="${2:-}"
-    log_call "link called"
+    # The real CLI takes the key as an optional positional arg and otherwise
+    # falls back to a hidden stdin prompt (promptHidden) that tolerates
+    # non-TTY input. provision.sh uses the STDIN path so the long-lived org
+    # key never appears in argv (ps//proc). Record which path was used —
+    # never log the value.
+    key=""
+    key_src="argv"
+    if [[ $# -ge 2 && -n "${2:-}" ]]; then
+      key="$2"
+    else
+      key_src="stdin"
+      key="$(cat || true)"
+    fi
+    log_call "link ($key_src)"
+    if [[ -z "$key" ]]; then
+      echo "agentreel link: no key provided (fake)." >&2
+      exit 1
+    fi
     if [[ "${FAKE_LINK_FAIL:-0}" == "1" ]]; then
       echo "Validation failed: key $key was rejected (fake)." >&2
       exit 1
@@ -181,6 +261,7 @@ case "$cmd" in
     exit 0
     ;;
   *)
+    log_call "agentreel $*"
     echo "(fake-agentreel) $*"
     exit 0
     ;;
@@ -190,12 +271,35 @@ STUB
   if [[ "$with_sudo" == "1" ]]; then
     cat > "$T/stubs/sudo" <<'STUB'
 #!/bin/bash
-# fake sudo: chown is faked (tests run unprivileged), `-n true` succeeds,
+# fake sudo: logs every argv (tests assert `-n` is always used — priv() must
+# never block on a password prompt — and that the org key never appears),
+# fakes chown (tests run unprivileged), handles the `-n true` passwordless
+# probe (FAKE_SUDO_PROBE_FAIL=1 simulates a sudo that needs a password),
 # everything else execs as the current user.
+printf 'sudo %s\n' "$*" >> "${STUB_LOG:-/dev/null}"
+if [[ -n "${AGENTREEL_API_KEY:-}" ]]; then
+  printf 'env-leak: sudo inherited AGENTREEL_API_KEY\n' >> "${STUB_LOG:-/dev/null}"
+fi
 case "${1:-}" in
-  chown) exit 0 ;;
-  -n) shift; exec "$@" ;;
-  *) exec "$@" ;;
+  -n)
+    # The passwordless probe: succeed, or simulate a sudo that needs a
+    # password. Handled explicitly — no `exec true` (there is no stub `true`;
+    # `true` is a bash builtin, so it cannot be symlinked into the stub dir).
+    if [[ "${2:-}" == "true" ]]; then
+      if [[ "${FAKE_SUDO_PROBE_FAIL:-0}" == "1" ]]; then
+        exit 1
+      fi
+      exit 0
+    fi
+    if [[ "${2:-}" == "chown" ]]; then
+      exit 0
+    fi
+    shift
+    exec "$@"
+    ;;
+  *)
+    exec "$@"
+    ;;
 esac
 STUB
   fi
@@ -221,6 +325,7 @@ STUB
 
 # --- runner ------------------------------------------------------------------
 EXTRA_ENV=()
+EXTRA_BASH_FLAGS=()
 run_provision() {
   # run_provision <testdir> <script-args...>  — sets LAST_RC / LAST_OUT / LAST_LOG
   local T="$1"; shift
@@ -236,14 +341,18 @@ run_provision() {
     "STUB_NPM_ROOT=$T/npm-root"
     "STUB_SANDBOX=$T"
     "FAKE_STAGE_ROOT=$T/stage"
+    "STUB_BUNDLE_PREFIX=$T/stage/Library/Application Support/AgentReel"
   )
   env -u CLAUDECODE -u CLAUDE_CODE_CHILD_SESSION -u CURSOR_AGENT \
     "${base_env[@]}" ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
-    "$REAL_BASH" "$PROVISION" "$@" > "$LAST_OUT" 2>&1 || LAST_RC=$?
+    "$REAL_BASH" ${EXTRA_BASH_FLAGS[@]+"${EXTRA_BASH_FLAGS[@]}"} "$PROVISION" "$@" > "$LAST_OUT" 2>&1 || LAST_RC=$?
 }
 
 expect_exit() { # expect_exit <testdir> <expected-rc>
   if [[ "$LAST_RC" == "$2" ]]; then ok "exit code $2"; else bad "expected exit $2, got $LAST_RC (see $1/out.txt)"; fi
+}
+expect_nonzero_exit() {
+  if [[ "$LAST_RC" != 0 ]]; then ok "exit non-zero"; else bad "expected non-zero exit, got 0 (see $1/out.txt)"; fi
 }
 expect_contains() { # expect_contains <file> <fixed-string>
   if grep -qF -- "$2" "$1"; then ok "output contains: $2"; else bad "output missing: $2"; fi
@@ -262,6 +371,33 @@ expect_file() {
 }
 expect_no_file() {
   if [[ -e "$2" ]]; then bad "file must not exist: $2"; else ok "nothing written: ${2#"$TMPROOT"/}"; fi
+}
+expect_sudo_all_n() { # P1-8: every sudo invocation must use -n (never blocks on a prompt)
+  local sudo_lines bare
+  sudo_lines="$(grep '^sudo ' "$2" 2>/dev/null || true)"
+  if [[ -z "$sudo_lines" ]]; then
+    bad "no sudo calls in the log — the -n assertion would be vacuous"
+    return
+  fi
+  bare="$(printf '%s\n' "$sudo_lines" | grep -v -- '-n' || true)"
+  if [[ -n "$bare" ]]; then
+    bad "sudo was invoked without -n (could block on a password prompt): $bare"
+  else
+    ok "every sudo call used -n (never blocks on a prompt)"
+  fi
+}
+expect_bundle_modes_clean() { # P1-2: no group/world-writable file under the bundle prefix
+  local prefix="$1" found
+  if [[ ! -d "$prefix" ]]; then
+    bad "bundle prefix missing, cannot mode-check: $prefix"
+    return
+  fi
+  found="$(find "$prefix" \( -perm -002 -o -perm -020 \) -print 2>/dev/null || true)"
+  if [[ -z "$found" ]]; then
+    ok "bundle tree has no group/world-writable files"
+  else
+    bad "bundle tree has group/world-writable files: $found"
+  fi
 }
 
 # =============================================================================
@@ -285,9 +421,28 @@ expect_exit "$T" 2
 expect_contains "$LAST_OUT" "invalid"
 
 T="$TMPROOT/relative-root"; make_stubs "$T" 1; EXTRA_ENV=()
-run_provision "$T" --root relative/dir
+# Pin a version so argument validation reaches the --root check (a real run
+# with no version is rejected earlier by the pinning guard).
+run_provision "$T" --version 0.2.10 --root relative/dir
 expect_exit "$T" 2
 expect_contains "$LAST_OUT" "absolute path"
+
+# =============================================================================
+printf '── version pinning (P1-4) ──\n'
+T="$TMPROOT/unpinned-real-run"; make_stubs "$T" 1; EXTRA_ENV=()
+run_provision "$T" --root "$T/stage"
+expect_exit "$T" 2
+expect_contains "$LAST_OUT" "must pin an exact version"
+
+T="$TMPROOT/latest-real-run"; make_stubs "$T" 1; EXTRA_ENV=()
+run_provision "$T" --version latest --root "$T/stage"
+expect_exit "$T" 2
+expect_contains "$LAST_OUT" "must pin an exact version"
+
+T="$TMPROOT/dry-run-latest"; make_stubs "$T" 1; EXTRA_ENV=()
+run_provision "$T" --dry-run --root "$T/stage"
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "version: latest"
 
 # =============================================================================
 printf '── platform detection ──\n'
@@ -317,6 +472,39 @@ expect_contains "$LAST_OUT" "Node.js >= 20 not found"
 expect_contains "$LAST_OUT" "v18.20.4"
 
 # =============================================================================
+printf '── trust anchor (P1-1) ──\n'
+# A node/npm/sudo chain through a group/world-writable dir must be refused...
+T="$TMPROOT/writable-node-chain"; make_stubs "$T" 1
+chmod 0777 "$T/stubs"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "group/world-writable"
+expect_contains "$LAST_OUT" "--allow-writable-hook"
+# ...unless --allow-writable-hook is passed explicitly (then it proceeds,
+# loudly warned, and managed install uses the user-writable hook path).
+T="$TMPROOT/writable-chain-accepted"; make_stubs "$T" 1
+chmod 0777 "$T/stubs"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage" --allow-writable-hook
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "accepting node in a group/world-writable chain"
+expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
+
+# =============================================================================
+printf '── fallback-dirs-only node/npm ──\n'
+# node/npm missing from PATH, present only via AGENTREEL_NODE_FALLBACK_DIRS.
+T="$TMPROOT/fallback-only"; make_stubs "$T" 1
+mkdir -p "$T/fallback-bin"
+cp "$T/stubs/node" "$T/stubs/npm" "$T/fallback-bin/"
+rm -f "$T/stubs/node" "$T/stubs/npm"
+EXTRA_ENV=("AGENTREEL_NODE_FALLBACK_DIRS=$T/fallback-bin")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "node: $T/fallback-bin/node"
+expect_contains "$LAST_OUT" "npm: $T/fallback-bin/npm"
+
+# =============================================================================
 printf '── dry run ──\n'
 T="$TMPROOT/dry-run"; make_stubs "$T" 1; EXTRA_ENV=()
 run_provision "$T" --dry-run --version=0.2.10 --root "$T/stage"
@@ -324,8 +512,27 @@ expect_exit "$T" 0
 expect_contains "$LAST_OUT" "DRY RUN"
 expect_contains "$LAST_OUT" "[dry-run] would run"
 expect_log_lacks "$T" "$LAST_LOG" "npm install"
+# P2-1: the ONLY npm call under --dry-run is the read-only `root -g` probe.
+npm_calls="$(grep -c '^npm ' "$LAST_LOG" 2>/dev/null || true)"
+if [[ "$npm_calls" == "1" ]] && grep -q '^npm root -g$' "$LAST_LOG"; then
+  ok "only npm call under --dry-run is 'npm root -g'"
+else
+  bad "dry-run made npm calls beyond 'root -g' (count=$npm_calls, see $LAST_LOG)"
+fi
 expect_no_file "$T" "$T/stage/Library/Application Support/AgentReel/lib/node_modules/@agentreel/agent/dist/cli.js"
 expect_no_file "$T" "$T/stage/Library/Application Support/ClaudeCode/managed-settings.json"
+
+# =============================================================================
+printf '── dry run with org key (P0-2) ──\n'
+T="$TMPROOT/dry-run-with-key"; make_stubs "$T" 1
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY")
+run_provision "$T" --dry-run --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+expect_log_lacks "$T" "$LAST_LOG" "link"
+expect_not_contains "$LAST_OUT" "$FAKE_KEY"
+expect_not_contains "$LAST_OUT" "SECRETTEST9999"
+expect_contains "$LAST_OUT" "would run: agentreel link"
+expect_log_lacks "$T" "$LAST_LOG" "env-leak"
 
 # =============================================================================
 printf '── happy path (staged, sudo stub) ──\n'
@@ -345,6 +552,11 @@ expect_contains "$LAST_OUT" "version:         0.2.10"
 expect_contains "$LAST_OUT" "hook command:"
 expect_contains "$LAST_OUT" "(present)"
 expect_contains "$LAST_OUT" "Machine provisioned"
+# P1-2: chown was issued for the whole prefix, and the materialized tree is
+# mode-checkable and clean (no group/world-writable files).
+expect_log_has "$T" "$LAST_LOG" "chown -R 0:0 $T/stage/Library/Application Support/AgentReel"
+expect_bundle_modes_clean "$T" "$T/stage/Library/Application Support/AgentReel"
+expect_sudo_all_n "$T" "$LAST_LOG"
 
 # =============================================================================
 printf '── idempotent re-run (pinned version) ──\n'
@@ -358,14 +570,45 @@ expect_log_lacks "$T" "$LAST_LOG" "npm install"
 expect_log_has "$T" "$LAST_LOG" "managed install --yes"
 
 # =============================================================================
-printf '── org key masking ──\n'
+printf '── bundle re-verification (P1-2) ──\n'
+# A bundle whose --version no longer matches the pin must be reinstalled,
+# never blindly trusted on a bare existence check.
+T="$TMPROOT/rerun-version-drift"; make_stubs "$T" 1; EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+EXTRA_ENV=("FAKE_BUNDLE_VERSION=0.2.9")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+EXTRA_ENV=()
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "failed verification"
+expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix"
+# A group/world-writable file left inside the bundle tree must trigger a
+# reinstall AND a loud refusal when it survives (npm never removes extra files).
+T="$TMPROOT/rerun-tampered-modes"; make_stubs "$T" 1; EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+evil="$T/stage/Library/Application Support/AgentReel/lib/node_modules/@agentreel/agent/dist/evil.js"
+echo "tampered" > "$evil"
+chmod 0666 "$evil"
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "group/world-writable"
+expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix"
+expect_log_has "$T" "$LAST_LOG" "chown -R 0:0"
+
+# =============================================================================
+printf '── org key masking (P0-2) ──\n'
 T="$TMPROOT/org-mask"; make_stubs "$T" 1
-EXTRA_ENV=("AGENTREEL_API_KEY=ar_live_SECRETTEST9999xyz")
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY")
 run_provision "$T" --version 0.2.10 --root "$T/stage"
 expect_exit "$T" 0
 expect_not_contains "$LAST_OUT" "SECRETTEST9999"
 expect_contains "$LAST_OUT" "[redacted]"
-expect_log_has "$T" "$LAST_LOG" "link called"
+# The key arrived on STDIN (the CLI's hidden-prompt fallback), never argv:
+# no stub log line may contain the key, and no stub may inherit it in env.
+expect_log_has "$T" "$LAST_LOG" "link (stdin)"
+expect_log_lacks "$T" "$LAST_LOG" "$FAKE_KEY"
+expect_log_lacks "$T" "$LAST_LOG" "env-leak"
 expect_contains "$LAST_OUT" "linked for"
 
 T="$TMPROOT/bad-key"; make_stubs "$T" 1
@@ -376,12 +619,80 @@ expect_contains "$LAST_OUT" "does not look like an AgentReel key"
 expect_not_contains "$LAST_OUT" "ar_test_notakey"
 
 T="$TMPROOT/link-fail"; make_stubs "$T" 1
-EXTRA_ENV=("AGENTREEL_API_KEY=ar_live_SECRETTEST9999xyz" "FAKE_LINK_FAIL=1")
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY" "FAKE_LINK_FAIL=1")
 run_provision "$T" --version 0.2.10 --root "$T/stage"
 expect_exit "$T" 1
 expect_not_contains "$LAST_OUT" "SECRETTEST9999"
 expect_contains "$LAST_OUT" "link FAILED"
 expect_contains "$LAST_OUT" "provisioning summary"
+expect_log_has "$T" "$LAST_LOG" "link (stdin)"
+expect_log_lacks "$T" "$LAST_LOG" "$FAKE_KEY"
+
+# =============================================================================
+printf '── xtrace cannot leak the key (P0-2) ──\n'
+# Even under `bash -x`, the key must never reach output: xtrace is disabled
+# before the key is read, and the run must still succeed.
+T="$TMPROOT/xtrace-no-leak"; make_stubs "$T" 1
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY")
+EXTRA_BASH_FLAGS=("-x")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+EXTRA_BASH_FLAGS=()
+expect_exit "$T" 0
+expect_not_contains "$LAST_OUT" "$FAKE_KEY"
+expect_not_contains "$LAST_OUT" "SECRETTEST9999"
+if grep -q '^+ ' "$LAST_OUT"; then
+  ok "bash -x tracing was active (and still leaked nothing)"
+else
+  bad "xtrace was not active — the leak test would be vacuous"
+fi
+
+# =============================================================================
+printf '── ERR trap cannot leak the key (P0-2) ──\n'
+# A failing `sed` makes the first emit() (npm install output) fail with the
+# key set in the environment. The ERR trap must print only the line number —
+# never BASH_COMMAND, which could carry expanded secrets.
+T="$TMPROOT/err-trap-no-leak"; make_stubs "$T" 1
+rm -f "$T/stubs/sed"
+printf '#!/bin/bash\nexit 1\n' > "$T/stubs/sed"
+chmod +x "$T/stubs/sed"
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_nonzero_exit "$T"
+expect_contains "$LAST_OUT" "aborted unexpectedly (line"
+expect_not_contains "$LAST_OUT" "$FAKE_KEY"
+expect_not_contains "$LAST_OUT" "SECRETTEST9999"
+expect_log_has "$T" "$LAST_LOG" "npm install"
+expect_log_lacks "$T" "$LAST_LOG" "env-leak"
+
+# =============================================================================
+printf '── doctor failure is non-fatal ──\n'
+T="$TMPROOT/doctor-fail"; make_stubs "$T" 1
+EXTRA_ENV=("FAKE_DOCTOR_FAIL=1")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "non-fatal"
+expect_contains "$LAST_OUT" "ran with exit 1"
+
+# =============================================================================
+printf '── bundle install failure ──\n'
+T="$TMPROOT/bundle-fail"; make_stubs "$T" 1
+EXTRA_ENV=("FAKE_BUNDLE_FAIL=1")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "Bundle install into"
+
+# =============================================================================
+printf '── sudo needs a password (P1-8) ──\n'
+# `sudo -n true` fails: ELEVATED must stay 0, privileged steps skip cleanly
+# (no hang, no bare sudo), and the run still exits 0 with an honest summary.
+T="$TMPROOT/sudo-needs-password"; make_stubs "$T" 1
+EXTRA_ENV=("FAKE_SUDO_PROBE_FAIL=1")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "requires a password"
+expect_contains "$LAST_OUT" "SKIPPED"
+expect_log_lacks "$T" "$LAST_LOG" "managed install"
+expect_sudo_all_n "$T" "$LAST_LOG"
 
 # =============================================================================
 printf '── no root, no sudo ──\n'
@@ -418,6 +729,27 @@ expect_exit "$T" 1
 expect_contains "$LAST_OUT" "managed install failed"
 expect_contains "$LAST_OUT" "INSTALL FAILED"
 expect_contains "$LAST_OUT" "provisioning summary"
+
+# =============================================================================
+printf '── AGENTREEL_VERSION env var ──\n'
+T="$TMPROOT/version-env"; make_stubs "$T" 1
+EXTRA_ENV=("AGENTREEL_VERSION=0.2.10")
+run_provision "$T" --root "$T/stage"
+expect_exit "$T" 0
+expect_log_has "$T" "$LAST_LOG" "npm install -g @agentreel/agent@0.2.10"
+expect_contains "$LAST_OUT" "version:         0.2.10"
+
+# =============================================================================
+printf '── script version consistency (release drift guard) ──\n'
+# SCRIPT_VERSION in provision.sh must track apps/local-agent/package.json so
+# release-time drift fails CI (the script ships with each release tag).
+SCRIPT_V="$(sed -n 's/^SCRIPT_VERSION="\([^"]*\)".*/\1/p' "$PROVISION" | head -1)"
+PKG_V="$(grep -m1 '"version"' "$REPO_ROOT/apps/local-agent/package.json" | sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p')"
+if [[ -n "$SCRIPT_V" && "$SCRIPT_V" == "$PKG_V" ]]; then
+  ok "SCRIPT_VERSION ($SCRIPT_V) matches apps/local-agent/package.json"
+else
+  bad "SCRIPT_VERSION drift: script=$SCRIPT_V package=$PKG_V (bump both at release time)"
+fi
 
 # =============================================================================
 printf '\n%s passed, %s failed\n' "$PASS" "$FAIL"

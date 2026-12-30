@@ -14,37 +14,49 @@
 #   --dry-run              Print every action; change nothing. No mutating
 #                          npm calls, no writes, no network, no policy files.
 #                          Read-only probes (uname, node --version,
-#                          `npm root -g`, `sudo -n true`) still run.
-#   --version <v>          Version or dist-tag to install (default: env
-#                          AGENTREEL_VERSION, else "latest"). Also --version=<v>.
+#                          `npm root -g`, `sudo -n true`, stat/find trust
+#                          checks) still run.
+#   --version <v>          Exact version to install (e.g. 0.2.10; env
+#                          AGENTREEL_VERSION). A real run REQUIRES an exact
+#                          pin — `latest`/dist-tags are allowed only with
+#                          --dry-run (npm resolves them at install time, and
+#                          this script runs as root). Also --version=<v>.
 #   --root <dir>           Stage every system write under <dir> instead of /:
 #                          the root-owned bundle lands under <dir> and
 #                          `managed install` gets the CLI's own --root staging
 #                          flag (writes <dir>/etc/... instead of /etc/...).
 #                          For image builds and sandbox tests. Absolute path.
-#   --allow-writable-hook  When root/sudo is NOT available, still run
+#   --allow-writable-hook  Accept a hook binary in a user-writable location:
+#                          (a) when root/sudo is NOT available, still run
 #                          `managed install` against the user-writable npm
-#                          global binary (--allow-user-writable-hook). NOT
-#                          RECOMMENDED: any local user can replace the hook
-#                          binary. Only honored when explicitly passed.
+#                          global binary (--allow-user-writable-hook), and
+#                          (b) skip the node/npm/sudo trust-anchor check that
+#                          otherwise refuses a group/world-writable binary
+#                          chain. NOT RECOMMENDED: any local user can replace
+#                          the hook binary. Only honored when explicitly
+#                          passed.
 #   --help, -h             Show usage.
 #
 # ENVIRONMENT
-#   AGENTREEL_VERSION            Version/dist-tag to install (default latest).
+#   AGENTREEL_VERSION            Exact version for real runs (required);
+#                                `latest`/dist-tags only with --dry-run.
 #   AGENTREEL_API_KEY            Optional org link key (starts with ar_live_).
-#                                Mapped to the CLI's non-interactive
-#                                `agentreel link <key>` path. The value is
-#                                NEVER echoed: output of the link step (and of
-#                                every wrapped CLI command) passes through a
-#                                masking filter that redacts the key and any
-#                                `ar_live_...` token before it reaches stdout /
-#                                MDM logs. NOTE: the key travels as a command
-#                                argument, so it is briefly visible in the
-#                                local process list (`ps`) while `link` runs;
-#                                Phase 2 of the distribution plan replaces this
-#                                with single-use enrollment tokens. xtrace is
-#                                force-disabled below — never run this script
-#                                with `bash -x` while the key is set.
+#                                Captured into a shell-local variable and
+#                                UNSET from the environment immediately, so
+#                                npm/node children never inherit it. It is
+#                                NEVER passed as a command argument (argv is
+#                                world-readable via ps//proc) — it travels on
+#                                stdin to the CLI's non-interactive
+#                                `agentreel link` hidden-prompt path, which
+#                                tolerates non-TTY input. The value is NEVER
+#                                echoed: output of every wrapped CLI and npm
+#                                command passes through a masking filter that
+#                                redacts the key and any `ar_live_...` token
+#                                before it reaches stdout / MDM logs. xtrace
+#                                is force-disabled below (before the key is
+#                                read), so even `bash -x` cannot trace it.
+#                                Phase 2 replaces the shared key with
+#                                single-use enrollment tokens.
 #   AGENTREEL_NODE_FALLBACK_DIRS Colon-separated dirs searched for node/npm
 #                                when they are not on PATH (MDM shells have a
 #                                minimal PATH). Default:
@@ -55,15 +67,25 @@
 #      else. Windows has no managed-install path — deploy the templates in
 #      docs/managed-settings.md manually.
 #   2. Find Node >= 20 (PATH first, then the fallback dirs) and npm; fail
-#      with install guidance if missing.
-#   3. `npm install -g @agentreel/agent@<version>` (through sudo when not
-#      root) so the `agentreel` command is on PATH. Skipped when the version
-#      is pinned and the installed version already matches.
-#   4. When root or sudo is available: install a second, SELF-CONTAINED copy
-#      of the package under a root-owned prefix — /usr/local/lib/agentreel
-#      (Linux) or /Library/Application Support/AgentReel (macOS) — via
-#      `npm install -g --prefix <dir>`. The prefix copy is what hooks execute
-#      from: npm resolves the bundle's one external dependency
+#      with install guidance if missing. Then verify the trust anchor: the
+#      directory chain from each binary (node, npm, sudo) up to / must not
+#      contain a group- or world-writable directory (sticky /tmp-style dirs
+#      are exempt — they cannot have existing entries replaced by other
+#      users). A writable chain would let any local user swap the binary the
+#      hooks execute from, so the script REFUSES unless --allow-writable-hook
+#      is passed explicitly. Prefer a system-wide Node (official macOS pkg,
+#      distro package) over a Homebrew/nvm chain.
+#   3. `npm install -g @agentreel/agent@<version>` (through sudo -n when not
+#      root) so the `agentreel` command is on PATH; its output is masked.
+#      Skipped when the pinned version already matches AND the existing
+#      bundle passes verification (version + modes + ownership).
+#   4. When root or passwordless sudo is available: install a second,
+#      SELF-CONTAINED copy of the package under a root-owned prefix —
+#      /usr/local/lib/agentreel (Linux) or /Library/Application Support/
+#      AgentReel (macOS) — via `npm install -g --prefix <dir>`, then
+#      `chown -R 0:0` under `umask 022` and FAIL LOUDLY if anything under the
+#      prefix is still group/world-writable. The prefix copy is what hooks
+#      execute from: npm resolves the bundle's one external dependency
 #      (better-sqlite3 and its tree) into <prefix>/lib/node_modules, so the
 #      copy runs standalone. The bundle keeps its `#!/usr/bin/env node`
 #      shebang and stays executable.
@@ -76,19 +98,17 @@
 #      editor's hook environment has a minimal PATH). --yes covers the MDM
 #      non-TTY case. The CLI's agent-session guard (it refuses to run inside
 #      a Claude Code / Cursor session) still applies by design; MDM and
-#      launchd runs are not agent sessions, so they pass. The tamper check
-#      inspects every hook-command token and its parent directories: if Node
-#      itself lives in a user-writable tree (e.g. Homebrew on Apple Silicon)
-#      you get a WARNING but the install proceeds, because --hook-command was
-#      explicit. Install Node system-wide (official macOS pkg, distro package)
-#      for a fully root-owned chain.
+#      launchd runs are not agent sessions, so they pass. The CLI's own
+#      tamper check still inspects the hook-command chain at install time —
+#      step 2's up-front check is the first line of defense and refuses a
+#      group/world-writable chain before anything is installed.
 #   6. If AGENTREEL_API_KEY is set: validate the ar_live_ prefix, run
-#      `agentreel link <key>` with masked output, report success/failure.
-#      Linking is PER-USER (~/.agentreel/config.json of the account running
-#      this script): under MDM that is root, which validates the key but does
-#      not seed employee accounts — each user still links in their own
-#      session (or waits for Phase 2 zero-touch enrollment). Without a key,
-#      the script says so and moves on.
+#      `agentreel link` with the key on STDIN (never argv) and masked output,
+#      report success/failure. Linking is PER-USER (~/.agentreel/config.json
+#      of the account running this script): under MDM that is root, which
+#      validates the key but does not seed employee accounts — each user
+#      still links in their own session (or waits for Phase 2 zero-touch
+#      enrollment). Without a key, the script says so and moves on.
 #   7. Run `agentreel doctor` (read-only, best effort) and print a summary
 #      block: version, hook command, managed-policy file state, org state,
 #      next step.
@@ -97,31 +117,52 @@
 #   0  Everything the script could do, it did. Check the summary for skipped
 #      steps (e.g. managed install skipped without root — the summary says
 #      what is missing and how to fix it).
-#   1  Hard failure: unsupported platform/arch, missing or too-old Node, npm
-#      install failed, managed install ran and failed, or org link failed.
-#   2  Bad usage (unknown flag, bad --version/--root value).
+#   1  Hard failure: unsupported platform/arch, missing/too-old/untrusted
+#      Node or npm, npm install failed, managed install ran and failed, or
+#      org link failed.
+#   2  Bad usage (unknown flag, bad --version/--root value, or an unpinned
+#      version on a real run).
 #
 # NOTES
 #   - Requires bash (shebang). Paste it as a script file so the shebang is
 #     honored; do not pipe it into `sh -c`. Written for bash 3.2+ (the macOS
 #     /bin/bash default), no bash-4-only features.
-#   - stdin never needs to be a TTY: `managed install` always gets --yes.
-#     This is the MDM case.
+#   - stdin never needs to be a TTY: `managed install` always gets --yes and
+#     the org key travels on a pipe. This is the MDM case.
 #   - Do not run this inside a Claude Code or Cursor session and expect
 #     `managed install` to succeed — the CLI refuses by design (agent-session
 #     guard: CLAUDECODE / CLAUDE_CODE_CHILD_SESSION / CURSOR_AGENT markers
 #     and process ancestry). Run it from MDM, launchd, or a plain terminal.
+#   - Release integrity: SCRIPT_VERSION below tracks the CLI release version
+#     (apps/local-agent/package.json — the provision test suite fails on
+#     drift). Each release tag must publish `sha256sum scripts/provision.sh`
+#     in its release notes; admins fetch the script from the immutable tag,
+#     verify that checksum, and paste the verified copy into MDM.
 # =============================================================================
-set -euo pipefail
+# -E (errtrace) so the ERR trap below also fires for failures inside functions
+# and pipelines (emit/mask_secrets); without it `set -e` would exit silently
+# from a nested function and never print the abort message.
+set -Eeuo pipefail
 # Secret hygiene: a caller's xtrace would print AGENTREEL_API_KEY expansions.
+# Disabled BEFORE the key is read below, so even `bash -x` cannot trace it.
 set +o xtrace 2>/dev/null || true
+# Bundle/mode hardening: never let the caller's umask produce group/world-
+# writable files in the root-owned bundle tree (post-chown scan enforces it).
+umask 022
 
 PACKAGE="@agentreel/agent"
-SCRIPT_VERSION="0.1.0" # provision script version (not the CLI version)
+# Tracks the CLI release version (apps/local-agent/package.json); the
+# provision test suite asserts they stay equal so release-time drift fails CI.
+SCRIPT_VERSION="0.2.10"
 
 # --- defaults (env overridable) ----------------------------------------------
 AGENTREEL_VERSION="${AGENTREEL_VERSION:-latest}"
-AGENTREEL_API_KEY="${AGENTREEL_API_KEY:-}"
+# Secret hygiene: capture the org key into a shell-local and drop the variable
+# from the environment before anything else runs, so npm/node/sudo children
+# never inherit it. mask_secrets() and the link step read API_KEY; the key
+# reaches `agentreel link` on stdin only — never in argv (ps//proc).
+API_KEY="${AGENTREEL_API_KEY:-}"
+unset AGENTREEL_API_KEY
 NODE_FALLBACK_DIRS="${AGENTREEL_NODE_FALLBACK_DIRS:-/usr/local/bin:/opt/homebrew/bin}"
 
 DRY_RUN=0
@@ -135,7 +176,7 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 err() { printf 'error: %s\n' "$*" >&2; }
 
 # Only the line number: BASH_COMMAND can carry expanded arguments (the API
-# key travels as one), so it must never reach stderr / MDM logs.
+# key travels through here), so it must never reach stderr / MDM logs.
 trap 'err "provisioning aborted unexpectedly (line $LINENO)"' ERR
 
 usage() {
@@ -145,20 +186,25 @@ Usage: provision.sh [options]
 
 Options:
   --dry-run               Print every action; change nothing.
-  --version <v>           Version/dist-tag to install (env AGENTREEL_VERSION,
-                          default: latest).
+  --version <v>           Exact version to install (e.g. 0.2.10). A real run
+                          requires an exact pin; `latest`/dist-tags are
+                          allowed only with --dry-run (env AGENTREEL_VERSION).
   --root <dir>            Stage system writes under <dir> (absolute path);
                           for image builds and tests. Passes --root to
                           `agentreel managed install`.
-  --allow-writable-hook   Without root/sudo, install managed hooks from the
-                          user-writable npm binary anyway (NOT RECOMMENDED).
+  --allow-writable-hook   Accept a user-writable hook binary: install without
+                          root from the user-writable npm binary anyway AND
+                          skip the node/npm/sudo trust-anchor check.
+                          NOT RECOMMENDED.
   --help, -h              Show this help.
 
 Environment:
-  AGENTREEL_VERSION       Version/dist-tag (default: latest).
-  AGENTREEL_API_KEY       Org link key (ar_live_...). Never echoed; all
-                          output is masked. Links the account running the
-                          script (root under MDM).
+  AGENTREEL_VERSION       Exact version for real runs (required); `latest`
+                          only with --dry-run.
+  AGENTREEL_API_KEY       Org link key (ar_live_...). Never echoed and never
+                          in argv — passed to `agentreel link` on stdin and
+                          unset from the environment immediately. Links the
+                          account running the script (root under MDM).
   AGENTREEL_NODE_FALLBACK_DIRS
                           Dirs searched for node/npm when not on PATH
                           (default: /usr/local/bin:/opt/homebrew/bin).
@@ -169,6 +215,10 @@ EOF
 
 # --- argument parsing ---------------------------------------------------------
 VERSION_RE='^[A-Za-z0-9][A-Za-z0-9._+~-]*$'
+# An exact version pin: x.y.z with optional prerelease/build metadata.
+# Dist-tags (latest, beta, next...) do NOT match — they are resolved by the
+# registry at install time, too much trust for a root-run installer.
+PIN_RE='^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?(\+[A-Za-z0-9.-]+)?$'
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -196,6 +246,11 @@ if ! [[ "$AGENTREEL_VERSION" =~ $VERSION_RE ]]; then
   err "invalid --version / AGENTREEL_VERSION value: expected a version or dist-tag like 0.2.10, latest, or 0.3.0-beta.1"
   exit 2
 fi
+if [[ "$DRY_RUN" == 0 ]] && ! [[ "$AGENTREEL_VERSION" =~ $PIN_RE ]]; then
+  err "--version / AGENTREEL_VERSION must pin an exact version for a real run (e.g. 0.2.10), got: $AGENTREEL_VERSION"
+  err "'latest' and dist-tags are resolved by npm at install time, and this script runs as root. Use --dry-run to preview, or pass --version <exact-version>."
+  exit 2
+fi
 if [[ -n "$ROOT" ]]; then
   if [[ "$ROOT" != /* ]]; then err "--root must be an absolute path, got: $ROOT"; exit 2; fi
   while [[ "$ROOT" == */ && "$ROOT" != "/" ]]; do ROOT="${ROOT%/}"; done
@@ -204,11 +259,13 @@ fi
 # --- secret masking -----------------------------------------------------------
 # Replace any occurrence of the API key (including the truncated form the CLI
 # prints) and any ar_live_... token with [redacted]. The key charset is
-# validated to [A-Za-z0-9_-] below, so it is glob- and regex-safe here.
+# validated to [A-Za-z0-9_-] above, so it is glob- and regex-safe here.
+# Reads the shell-local API_KEY — AGENTREEL_API_KEY was unset at startup so
+# no child process can inherit it.
 mask_secrets() {
   local out key
   out="$(cat)"
-  key="${AGENTREEL_API_KEY:-}"
+  key="${API_KEY:-}"
   if [[ -n "$key" ]]; then
     out="${out//$key/[redacted]}"
     out="${out//${key:0:12}…/[redacted]}"
@@ -284,27 +341,74 @@ for marker in CLAUDECODE CLAUDE_CODE_CHILD_SESSION CURSOR_AGENT; do
   fi
 done
 
+# --- trust anchor: directory-chain writability ---------------------------------
+# Hooks execute `<node> <bundle>`; if any directory from a binary (node, npm,
+# sudo) up to / is group- or world-writable, any local user in that group (or
+# anyone, for world-writable) can swap the binary and hijack every future hook
+# run — the bundle's chown is then moot. Sticky directories (the 1xxx mode
+# digit, e.g. /tmp at 1777) are exempt: POSIX sticky semantics prevent
+# non-owners from replacing or deleting existing entries, so they cannot be
+# used to swap a binary. Matches the CLI's isGroupOrWorldWritable() semantics
+# (apps/local-agent/src/managed/hook-path.ts), portable across GNU/BSD stat.
+dir_mode_octal() {
+  # Prints e.g. "755" / "1777"; empty + non-zero exit when undeterminable.
+  local m=""
+  m="$(stat -c %a "$1" 2>/dev/null || true)"
+  if [[ -z "$m" ]]; then m="$(stat -f %Lp "$1" 2>/dev/null || true)"; fi
+  [[ -n "$m" ]] || return 1
+  printf '%s\n' "$m"
+}
+
+# dir_chain_writable <dir>: exit 0 = UNSAFE (a group/world-writable, non-sticky
+# dir exists in the chain from <dir> up to /), 1 = safe, 2 = cannot verify
+# (stat failed — treated as unsafe by the caller).
+dir_chain_writable() {
+  local d="$1" m v
+  while [[ -n "$d" && "$d" != "/" ]]; do
+    m="$(dir_mode_octal "$d")" || return 2
+    v=$((8#$m))
+    # 18 = 0o022 (group-write + world-write); 512 = 0o1000 (sticky bit).
+    if (( (v & 18) != 0 )) && (( (v & 512) == 0 )); then
+      return 0
+    fi
+    d="$(dirname "$d")"
+  done
+  return 1
+}
+
 # --- privilege handling --------------------------------------------------------
+# ELEVATED is set only after a SUCCESSFUL `sudo -n true` probe (never from
+# sudo's mere presence), and priv() always uses `sudo -n` so a step can never
+# block on a password prompt in an MDM/launchd run. sudo itself is not trusted
+# from a bare `command -v`: its directory chain must pass the same writability
+# check as node/npm.
 SUDO_BIN=""
 ELEVATED=0
 if [[ "$(id -u)" -eq 0 ]]; then
   ELEVATED=1
 elif command -v sudo >/dev/null 2>&1; then
-  SUDO_BIN="sudo"
-  ELEVATED=1
-  if [[ ! -t 0 ]] && ! sudo -n true 2>/dev/null; then
-    warn "sudo is available but needs a password and stdin is not a terminal."
-    warn "Privileged steps may fail; run this script as root (the MDM case) if that happens."
+  sudo_path="$(command -v sudo)"
+  if dir_chain_writable "$(dirname "$sudo_path")"; then
+    warn "sudo ($sudo_path) lives in a group/world-writable directory chain — not trusting it."
+    warn "A local user could replace sudo and intercept privileged steps. Treat sudo as unavailable."
+  elif sudo -n true 2>/dev/null; then
+    SUDO_BIN="sudo"
+    ELEVATED=1
+  else
+    warn "sudo is present but requires a password (the \`sudo -n true\` probe failed)."
+    warn "Non-interactive privileged steps will be SKIPPED; run this script as root (the MDM case) if it must provision."
   fi
 fi
 priv() {
-  if [[ -n "$SUDO_BIN" ]]; then "$SUDO_BIN" "$@"; else "$@"; fi
+  if [[ -n "$SUDO_BIN" ]]; then "$SUDO_BIN" -n "$@"; else "$@"; fi
 }
 
 # --- Node >= 20 detection ------------------------------------------------------
 NODE_BIN=""
+NODE_UNTRUSTED=""
 find_and_check_node() {
   local candidates dir c v major
+  local trusted="" untrusted=""
   local dir_array=()
   candidates="$(command -v node 2>/dev/null || true)"
   IFS=':' read -r -a dir_array <<< "$NODE_FALLBACK_DIRS"
@@ -320,45 +424,107 @@ $dir/node"
       major="${v#v}"
       major="${major%%.*}"
       if [[ "$major" =~ ^[0-9]+$ ]] && [[ "$major" -ge 20 ]]; then
-        NODE_BIN="$c"
-        return 0
+        # Trust anchor: a version-20+ node in a group/world-writable chain is
+        # only usable when --allow-writable-hook was passed explicitly.
+        # Trusted candidates win regardless of discovery order, so system dirs
+        # (/usr/local/bin, /usr/bin, distro paths) are preferred over a
+        # user-writable Homebrew/nvm entry earlier on PATH.
+        # (dir_chain_writable: exit 0 = UNSAFE chain, 1 = safe, 2 = unverifiable.)
+        if ! dir_chain_writable "$(dirname "$c")"; then
+          if [[ -z "$trusted" ]]; then trusted="$c"; fi
+        elif [[ -z "$untrusted" ]]; then
+          untrusted="$c"
+        fi
+        continue
       fi
       NODE_ERR_CANDIDATE="$c reports ${v:-<no version>}"
     fi
   done <<< "$candidates"
+  if [[ -n "$trusted" ]]; then
+    NODE_BIN="$trusted"
+    return 0
+  fi
+  if [[ -n "$untrusted" ]]; then
+    if [[ "$ALLOW_WRITABLE_HOOK" == 1 ]]; then
+      NODE_BIN="$untrusted"
+      warn "--allow-writable-hook was passed: accepting node in a group/world-writable chain:"
+      warn "  $untrusted"
+      warn "Any local user in that group (or anyone, for world-writable) could replace it and hijack hook runs."
+      return 0
+    fi
+    NODE_UNTRUSTED="$untrusted"
+    return 1
+  fi
   return 1
 }
 NODE_ERR_CANDIDATE=""
 if ! find_and_check_node; then
-  err "Node.js >= 20 not found on PATH or in the fallback dirs ($NODE_FALLBACK_DIRS)."
-  if [[ -n "$NODE_ERR_CANDIDATE" ]]; then err "Nearest candidate: $NODE_ERR_CANDIDATE"; fi
-  err "Install a system-wide Node 20+ first, then re-run:"
-  if [[ "$PLATFORM" == "darwin" ]]; then
-    err "  - macOS: the official Node.js pkg (https://nodejs.org — installs to /usr/local/bin, root-owned),"
-    err "    or Homebrew: brew install node@20 (ensure /opt/homebrew/bin is in the MDM PATH)."
+  if [[ -n "$NODE_UNTRUSTED" ]]; then
+    err "Node.js >= 20 was found only in a group/world-writable directory chain:"
+    err "  $NODE_UNTRUSTED"
+    err "Any local user in that group (or anyone, for world-writable) could replace it,"
+    err "and hooks execute from it — the root-owned bundle copy would not protect the chain."
+    err "Install a system-wide Node 20+ (official macOS pkg, distro package) so the chain is root-owned,"
+    err "or pass --allow-writable-hook to accept the risk explicitly."
   else
-    err "  - Debian/Ubuntu: NodeSource repo or your distro's nodejs >= 20 package"
-    err "  - RHEL/Fedora: dnf install nodejs (>= 20)"
-    err "  nvm/per-user installs do not work for MDM (root runs the script)."
+    err "Node.js >= 20 not found on PATH or in the fallback dirs ($NODE_FALLBACK_DIRS)."
+    if [[ -n "$NODE_ERR_CANDIDATE" ]]; then err "Nearest candidate: $NODE_ERR_CANDIDATE"; fi
+    err "Install a system-wide Node 20+ first, then re-run:"
+    if [[ "$PLATFORM" == "darwin" ]]; then
+      err "  - macOS: the official Node.js pkg (https://nodejs.org — installs to /usr/local/bin, root-owned),"
+      err "    or Homebrew: brew install node@20 (ensure /opt/homebrew/bin is in the MDM PATH)."
+    else
+      err "  - Debian/Ubuntu: NodeSource repo or your distro's nodejs >= 20 package"
+      err "  - RHEL/Fedora: dnf install nodejs (>= 20)"
+      err "  nvm/per-user installs do not work for MDM (root runs the script)."
+    fi
   fi
   exit 1
 fi
 dim "node: $NODE_BIN ($("$NODE_BIN" --version))"
 
 # --- npm detection -------------------------------------------------------------
+# Same trust-anchor treatment as node: trusted candidates win; an untrusted-only
+# chain is refused unless --allow-writable-hook was passed.
 NPM_BIN=""
-if command -v npm >/dev/null 2>&1; then
-  NPM_BIN="$(command -v npm)"
+NPM_UNTRUSTED=""
+npm_candidates="$(command -v npm 2>/dev/null || true)"
+npm_dirs=()
+IFS=':' read -r -a npm_dirs <<< "$NODE_FALLBACK_DIRS"
+for dir in "${npm_dirs[@]}"; do
+  if [[ -n "$dir" && -x "$dir/npm" ]]; then
+    npm_candidates="$npm_candidates
+$dir/npm"
+  fi
+done
+npm_trusted=""
+while IFS= read -r c; do
+  if [[ -n "$c" ]]; then
+    # (dir_chain_writable: exit 0 = UNSAFE chain, 1 = safe, 2 = unverifiable.)
+    if ! dir_chain_writable "$(dirname "$c")"; then
+      if [[ -z "$npm_trusted" ]]; then npm_trusted="$c"; fi
+    elif [[ -z "$NPM_UNTRUSTED" ]]; then
+      NPM_UNTRUSTED="$c"
+    fi
+  fi
+done <<< "$npm_candidates"
+if [[ -n "$npm_trusted" ]]; then
+  NPM_BIN="$npm_trusted"
+elif [[ -n "$NPM_UNTRUSTED" && "$ALLOW_WRITABLE_HOOK" == 1 ]]; then
+  NPM_BIN="$NPM_UNTRUSTED"
+  warn "--allow-writable-hook was passed: accepting npm in a group/world-writable chain:"
+  warn "  $NPM_UNTRUSTED"
 else
-  npm_dirs=()
-  IFS=':' read -r -a npm_dirs <<< "$NODE_FALLBACK_DIRS"
-  for dir in "${npm_dirs[@]}"; do
-    if [[ -n "$dir" && -x "$dir/npm" ]]; then NPM_BIN="$dir/npm"; break; fi
-  done
-fi
-if [[ -z "$NPM_BIN" ]]; then
-  err "npm not found on PATH or in the fallback dirs. npm ships with Node.js —"
-  err "reinstall Node 20+ system-wide (it includes npm) and re-run."
+  if [[ -n "$NPM_UNTRUSTED" ]]; then
+    err "npm was found only in a group/world-writable directory chain:"
+    err "  $NPM_UNTRUSTED"
+    err "npm runs install steps as root here; a swapped npm would run attacker code as root."
+    err "Install a system-wide Node/npm (it ships with Node) so the chain is root-owned,"
+    err "or pass --allow-writable-hook to accept the risk explicitly."
+  else
+    err "npm not found on PATH or in the fallback dirs. npm ships with Node.js —"
+    err "reinstall Node 20+ system-wide (it includes npm) and re-run."
+  fi
   exit 1
 fi
 dim "npm: $NPM_BIN"
@@ -382,6 +548,42 @@ pick_cli() {
   if [[ -f "$BUNDLE_CLI" ]]; then printf '%s\n' "$BUNDLE_CLI"; else printf '%s\n' "$NPM_CLI"; fi
 }
 
+# --- bundle verification (P1-2) ------------------------------------------------
+# An existing bundle is only trusted when its --version matches the pin, nothing
+# under the prefix is group/world-writable, and (outside --root staging, which
+# is caller-owned by design for image builds/tests) it is root-owned. The fresh-
+# install path enforces ownership via `chown -R 0:0` + a post-chown mode scan;
+# the skip path re-verifies so a tampered, writable, version-drifted, or
+# partially-deleted bundle is never accepted.
+bundle_bad_modes() {
+  # Prints every group/world-writable entry under the bundle prefix (empty =
+  # clean). Portable across GNU/BSD find (-perm -MODE = all bits set).
+  find "$BUNDLE_PREFIX" \( -perm -002 -o -perm -020 \) -print 2>/dev/null || true
+}
+
+file_uid() {
+  local u=""
+  u="$(stat -c %u "$1" 2>/dev/null || true)"
+  if [[ -z "$u" ]]; then u="$(stat -f %u "$1" 2>/dev/null || true)"; fi
+  printf '%s\n' "$u"
+}
+
+bundle_owner_ok() {
+  [[ "$(file_uid "$BUNDLE_PREFIX")" == "0" && "$(file_uid "$BUNDLE_CLI")" == "0" ]]
+}
+
+bundle_ok() {
+  local bv
+  [[ -f "$BUNDLE_CLI" ]] || return 1
+  bv="$("$NODE_BIN" "$BUNDLE_CLI" --version 2>/dev/null || true)"
+  [[ "$bv" == "$AGENTREEL_VERSION" ]] || return 1
+  [[ -z "$(bundle_bad_modes)" ]] || return 1
+  if [[ -z "$ROOT" ]]; then
+    bundle_owner_ok || return 1
+  fi
+  return 0
+}
+
 INSTALLED_VER=""
 if [[ -n "$NPM_CLI" && -f "$NPM_CLI" ]]; then
   INSTALLED_VER="$("$NODE_BIN" "$NPM_CLI" --version 2>/dev/null || true)"
@@ -389,19 +591,28 @@ fi
 
 SKIP_NPM=0
 if [[ "$AGENTREEL_VERSION" != "latest" && -n "$INSTALLED_VER" && "$INSTALLED_VER" == "$AGENTREEL_VERSION" && -f "$BUNDLE_CLI" ]]; then
-  SKIP_NPM=1
+  if bundle_ok; then
+    SKIP_NPM=1
+  else
+    info "→ Existing bundle under $BUNDLE_PREFIX failed verification (version/mode/ownership) — reinstalling."
+  fi
 fi
 PKG_SPEC="$PACKAGE@$AGENTREEL_VERSION"
 
 # --- step 1: npm global install (agentreel on PATH) ---------------------------
+# Output is captured and passed through emit()/mask_secrets like every other
+# wrapped command, so the masking invariant covers npm too.
 if [[ "$SKIP_NPM" == 1 ]]; then
   info "✓ $PACKAGE $INSTALLED_VER already installed — skipping npm install (pinned version matches)."
 else
   info "→ Installing $PKG_SPEC (npm global)…"
   if [[ "$DRY_RUN" == 1 ]]; then
-    info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN }npm install -g $PKG_SPEC"
+    info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN -n }npm install -g $PKG_SPEC"
   else
-    if ! priv "$NPM_BIN" install -g "$PKG_SPEC"; then
+    NPM_RC=0
+    NPM_OUT="$(priv "$NPM_BIN" install -g "$PKG_SPEC" 2>&1)" || NPM_RC=$?
+    emit "$NPM_OUT"
+    if [[ "$NPM_RC" != 0 ]]; then
       err "npm install -g $PKG_SPEC failed."
       if [[ "$ELEVATED" == 0 ]]; then
         err "Not running as root and no sudo: your npm prefix may not be writable."
@@ -423,10 +634,13 @@ if [[ "$ELEVATED" == 1 ]]; then
   else
     info "→ Installing root-owned bundle under $BUNDLE_PREFIX (self-contained npm prefix)…"
     if [[ "$DRY_RUN" == 1 ]]; then
-      info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN }npm install -g --prefix $BUNDLE_PREFIX $PKG_SPEC"
-      info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN }chown -R 0:0 $BUNDLE_PREFIX"
+      info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN -n }npm install -g --prefix $BUNDLE_PREFIX $PKG_SPEC"
+      info "[dry-run] would run: ${SUDO_BIN:+$SUDO_BIN -n }chown -R 0:0 $BUNDLE_PREFIX"
     else
-      if ! priv "$NPM_BIN" install -g --prefix "$BUNDLE_PREFIX" "$PKG_SPEC"; then
+      BUNDLE_NPM_RC=0
+      BUNDLE_NPM_OUT="$(priv "$NPM_BIN" install -g --prefix "$BUNDLE_PREFIX" "$PKG_SPEC" 2>&1)" || BUNDLE_NPM_RC=$?
+      emit "$BUNDLE_NPM_OUT"
+      if [[ "$BUNDLE_NPM_RC" != 0 ]]; then
         err "Bundle install into $BUNDLE_PREFIX failed."
         exit 1
       fi
@@ -437,6 +651,18 @@ if [[ "$ELEVATED" == 1 ]]; then
         err "Bundle not found after install: $BUNDLE_CLI"
         exit 1
       fi
+      # Fail loudly if anything under the root-owned prefix is still
+      # group/world-writable (umask 022 + chown -R 0:0 should make this
+      # impossible; a finding means something else wrote into the tree).
+      BUNDLE_BAD="$(bundle_bad_modes)"
+      if [[ -n "$BUNDLE_BAD" ]]; then
+        err "Refusing: group/world-writable file(s) under the root-owned bundle prefix $BUNDLE_PREFIX:"
+        while IFS= read -r bad_line; do
+          [[ -n "$bad_line" ]] && err "  $bad_line"
+        done <<< "$BUNDLE_BAD"
+        err "The bundle hooks execute from must not be writable by other users."
+        exit 1
+      fi
     fi
   fi
   HOOK_COMMAND="$NODE_BIN $BUNDLE_CLI"
@@ -445,6 +671,7 @@ if [[ "$ELEVATED" == 1 ]]; then
   else
     BUNDLE_VER="$("$NODE_BIN" "$BUNDLE_CLI" --version 2>/dev/null || true)"
     dim "bundle verified: $BUNDLE_CLI ($BUNDLE_VER)"
+    dim "bundle modes: clean (no group/world-writable files under the prefix)"
   fi
 
   info "→ Configuring system policy (agentreel managed install)…"
@@ -468,7 +695,7 @@ if [[ "$ELEVATED" == 1 ]]; then
     fi
   fi
 else
-  warn "Not running as root and sudo is unavailable — cannot create a root-owned hook binary."
+  warn "Not running as root, and sudo is unavailable or requires a password — cannot create a root-owned hook binary."
   warn "System policy (managed install) was SKIPPED; the machine is not enterprise-enforced."
   if [[ "$ALLOW_WRITABLE_HOOK" == 1 ]]; then
     warn "--allow-writable-hook was passed explicitly: managed hooks will run from the"
@@ -500,20 +727,24 @@ fi
 ORG_STATE="not linked"
 ORG_FAILED=0
 ORG_NEXT="Org linking is per-user: each employee runs \`agentreel link\` (hidden prompt) or \`agentreel link <org key>\` in their own terminal; \`agentreel init\` covers personal use."
-if [[ -n "$AGENTREEL_API_KEY" ]]; then
-  if ! [[ "$AGENTREEL_API_KEY" =~ ^ar_live_[A-Za-z0-9_-]+$ ]]; then
+if [[ -n "$API_KEY" ]]; then
+  if ! [[ "$API_KEY" =~ ^ar_live_[A-Za-z0-9_-]+$ ]]; then
     err "AGENTREEL_API_KEY is set but does not look like an AgentReel key."
     err "Keys start with \`ar_live_\` followed by letters, digits, _ or -. Value was not echoed."
     exit 1
   fi
   if [[ "$DRY_RUN" == 1 ]]; then
-    info "[dry-run] would run: agentreel link <AGENTREEL_API_KEY set, value masked>"
+    info "[dry-run] would run: agentreel link  (key supplied on stdin — value masked, never in argv)"
     ORG_STATE="dry-run (key present, not linked)"
   else
     LINK_CLI="$(pick_cli)"
     info "→ Linking org key for the account running this script (per-user config)…"
     LINK_RC=0
-    LINK_OUT="$(priv "$NODE_BIN" "$LINK_CLI" link "$AGENTREEL_API_KEY" 2>&1)" || LINK_RC=$?
+    # The key travels on stdin (the CLI's hidden-prompt path, which tolerates
+    # non-TTY input) — never in argv, where ps//proc would expose this
+    # long-lived fleet-shared key to every local user. Under sudo the pipe
+    # feeds sudo's stdin, which -n passes through to the child.
+    LINK_OUT="$(printf '%s\n' "$API_KEY" | priv "$NODE_BIN" "$LINK_CLI" link 2>&1)" || LINK_RC=$?
     emit "$LINK_OUT"
     if [[ "$LINK_RC" == 0 ]]; then
       ORG_STATE="linked for $(id -un 2>/dev/null || echo "uid $(id -u)") (key validated)"
