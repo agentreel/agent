@@ -60,6 +60,34 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 
 `agentreel hook` and `agentreel cursor-hook` are internal hook handlers (they read JSON from stdin) and are not for interactive use.
 
+## Enterprise provisioning (MDM)
+
+`scripts/provision.sh` is an idempotent, MDM-pasteable provisioning script (Phase 0 of the enterprise distribution plan). Point a Jamf / Kandji / Intune / Fleet "run script" policy at it (or run it from a terminal) and it, as root:
+
+1. verifies Node ≥ 20 (checking `/usr/local/bin` and `/opt/homebrew/bin` too, because MDM shells have a minimal `PATH`);
+2. installs `@agentreel/agent` globally (`npm install -g @agentreel/agent@<version>`);
+3. installs a self-contained, root-owned copy of the bundle under `/usr/local/lib/agentreel` (Linux) or `/Library/Application Support/AgentReel` (macOS);
+4. runs `agentreel managed install --yes --hook-command "<node> <root-owned bundle>"` so Claude Code and Cursor hooks execute from the root-owned binary (see [docs/managed-settings.md](docs/managed-settings.md));
+5. optionally seeds an org key (`AGENTREEL_API_KEY`, never echoed — all output is masked), runs `agentreel doctor`, and prints a summary with the next step.
+
+```bash
+# preview everything, change nothing
+curl -fsSL https://raw.githubusercontent.com/agentreel/agent/main/scripts/provision.sh -o provision.sh
+bash provision.sh --dry-run
+
+# real run (as root, e.g. from MDM)
+bash provision.sh --version 0.2.10
+```
+
+Flags: `--dry-run`, `--version <v>` (env `AGENTREEL_VERSION`, default `latest`), `--root <dir>` (stage every system write under a directory — image builds and tests; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY`, `AGENTREEL_NODE_FALLBACK_DIRS`.
+
+Notes:
+
+- **Org linking is per-user.** `AGENTREEL_API_KEY` links the account the script runs as (root under MDM) and validates the key; each employee still runs `agentreel link` in their own session for attribution until zero-touch enrollment (Phase 2) ships. The key travels as a command argument (briefly visible in `ps`) and Phase 2 replaces it with single-use enrollment tokens.
+- **Node ownership.** If Node itself lives in a user-writable tree (e.g. Homebrew on Apple Silicon), `managed install` prints a tamper warning but proceeds; install Node system-wide for a fully root-owned chain.
+- Run the script as a file (the `bash` shebang is honored); don't pipe it into `sh -c`. It needs bash ≥ 3.2 and never requires a TTY.
+- Sandbox tests (stubs only — no real installs, no real sudo): `bash scripts/provision.test.sh` or `pnpm test:provision`.
+
 ## Secret scanning (gitleaks)
 
 Pull request CI runs typecheck, tests, and build. Gitleaks also runs on publish. Still run gitleaks locally before you push. The repo config is `.gitleaks.toml`: the default rules, plus one allowlist for the fake secrets in `apps/local-agent/test/*.test.ts`, limited to the `generic-api-key` and `private-key` rules.
