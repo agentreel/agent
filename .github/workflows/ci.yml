@@ -53,6 +53,12 @@ jobs:
       - name: Build
         run: pnpm build
 
+      # Sandbox tests for scripts/provision.sh: stubbed PATH (no real npm,
+      # node, or sudo), temp-dir staging only. Guards the trust-anchor,
+      # key-masking, and pinning behaviour against regressions.
+      - name: Provision script tests
+        run: pnpm test:provision
+
       # Pack the published package and audit only its production tree, matching
       # what `npm i @agentreel/agent` installs. Fails the job on high or critical.
       - name: Audit published production dependencies

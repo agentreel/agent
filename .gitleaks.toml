@@ -12,3 +12,10 @@ paths = [
   '''^apps/local-agent/test/[^/]+\.test\.ts$''',
   '''^apps/local-agent/test/fixtures/[^/]+\.json$''',
 ]
+# scripts/provision.test.sh deliberately uses a fake org key (ar_live_…) to
+# prove the provisioning script never leaks it into argv, env, or output.
+# Scoped to that file and only to the rule the fake trips.
+[[allowlists]]
+description = "Fake org key in provision script sandbox tests"
+targetRules = ["generic-api-key"]
+paths = ['''^scripts/provision\.test\.sh$''']

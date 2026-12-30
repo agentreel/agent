@@ -68,29 +68,31 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 2. installs `@agentreel/agent` globally (`npm install -g @agentreel/agent@<version>`);
 3. installs a self-contained, root-owned copy of the bundle under `/usr/local/lib/agentreel` (Linux) or `/Library/Application Support/AgentReel` (macOS);
 4. runs `agentreel managed install --yes --hook-command "<node> <root-owned bundle>"` so Claude Code and Cursor hooks execute from the root-owned binary (see [docs/managed-settings.md](docs/managed-settings.md));
-5. optionally seeds an org key (`AGENTREEL_API_KEY`, never echoed — all output is masked), runs `agentreel doctor`, and prints a summary with the next step.
+5. optionally seeds an org key (`AGENTREEL_API_KEY` — handed to the CLI over stdin, never in argv, never echoed; all output is masked), runs `agentreel doctor`, and prints a summary with the next step.
 
 ```bash
-# preview everything, change nothing
-curl -fsSL https://raw.githubusercontent.com/agentreel/agent/main/scripts/provision.sh -o provision.sh
+# preview everything, change nothing (`latest` is only allowed in a dry run)
+curl -fsSL https://raw.githubusercontent.com/agentreel/agent/v0.2.11/scripts/provision.sh -o provision.sh
 bash provision.sh --dry-run
 
-# real run (as root, e.g. from MDM)
-bash provision.sh --version 0.2.10
+# real run (as root, e.g. from MDM): pin the exact npm version — a real run
+# refuses `latest` (exit 2). Keep the tag in the URL and --version identical.
+bash provision.sh --version 0.2.11
 ```
 
-Flags: `--dry-run`, `--version <v>` (env `AGENTREEL_VERSION`, default `latest`), `--root <dir>` (stage every system write under a directory — image builds and tests; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY`, `AGENTREEL_NODE_FALLBACK_DIRS`.
+Flags: `--dry-run`, `--version <v>` (env `AGENTREEL_VERSION`; defaults to `latest`, but a real run must pin an exact `x.y.z` — `latest` exits 2 so MDM never installs an unpinned build), `--root <dir>` (stage every system write under a directory — image builds and tests; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY`, `AGENTREEL_NODE_FALLBACK_DIRS`.
 
 Notes:
 
-- **Org linking is per-user.** `AGENTREEL_API_KEY` links the account the script runs as (root under MDM) and validates the key; each employee still runs `agentreel link` in their own session for attribution until zero-touch enrollment (Phase 2) ships. The key travels as a command argument (briefly visible in `ps`) and Phase 2 replaces it with single-use enrollment tokens.
-- **Node ownership.** If Node itself lives in a user-writable tree (e.g. Homebrew on Apple Silicon), `managed install` prints a tamper warning but proceeds; install Node system-wide for a fully root-owned chain.
+- **Org linking is per-user.** `AGENTREEL_API_KEY` links the account the script runs as (root under MDM) and validates the key; each employee still runs `agentreel link` in their own session for attribution until zero-touch enrollment (Phase 2) ships. The script unsets `AGENTREEL_API_KEY` from its environment right at startup (child processes never inherit it) and hands the key to `agentreel link` over **stdin** — never in argv, never visible in `ps` — and masks it in all output. Phase 2 replaces it with single-use enrollment tokens.
+- **Trust anchor.** The script checks every directory in the `node`/`npm`/`sudo` chain up to `/` and refuses a group/world-writable step (someone with write access could swap the binary) unless `--allow-writable-hook` is passed explicitly; trusted system paths win regardless of `PATH` order. If Node lives in a user-writable tree (e.g. Homebrew on Apple Silicon), install it system-wide instead.
+- **sudo.** Running as non-root, the script probes `sudo -n true` once. If sudo would prompt for a password, every privileged step is cleanly SKIPPED — never a hang, never a bare `sudo` — and the summary says to re-run as root.
 - Run the script as a file (the `bash` shebang is honored); don't pipe it into `sh -c`. It needs bash ≥ 3.2 and never requires a TTY.
 - Sandbox tests (stubs only — no real installs, no real sudo): `bash scripts/provision.test.sh` or `pnpm test:provision`.
 
 ## Secret scanning (gitleaks)
 
-Pull request CI runs typecheck, tests, and build. Gitleaks also runs on publish. Still run gitleaks locally before you push. The repo config is `.gitleaks.toml`: the default rules, plus one allowlist for the fake secrets in `apps/local-agent/test/*.test.ts`, limited to the `generic-api-key` and `private-key` rules.
+Pull request CI runs typecheck, tests, build, and the provision-script sandbox tests. Gitleaks also runs on publish. Still run gitleaks locally before you push. The repo config is `.gitleaks.toml`: the default rules, plus allowlists for the fake secrets in `apps/local-agent/test/*.test.ts` and the deliberately fake org key in `scripts/provision.test.sh`, limited to the rules that hit them.
 
 ```bash
 # full history, all branches
