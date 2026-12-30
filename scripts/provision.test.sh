@@ -40,6 +40,14 @@
 # Run: bash scripts/provision.test.sh   (or: pnpm test:provision)
 # =============================================================================
 set -euo pipefail
+# The suite's stubs assume an UNPRIVILEGED host (like CI runners and normal
+# dev machines): as root the script under test takes its root branch (no sudo
+# probe, priv() runs commands directly) and the no-sudo assertions cannot hold.
+if [[ "$(id -u)" -eq 0 ]]; then
+  echo "provision.test.sh: refusing to run as root — the suite requires an" >&2
+  echo "unprivileged host (its stubbed sudo/chown paths assume non-root, like CI)." >&2
+  exit 1
+fi
 # Deterministic stub/install file modes regardless of the caller's umask
 # (the trust-anchor checks read modes off the real filesystem).
 umask 022
@@ -52,6 +60,24 @@ REAL_BASH="$(command -v bash)"
 # The fake org key used across the security tests (allowlisted in .gitleaks.toml
 # for the generic-api-key rule — it is a fake, and its absence is asserted).
 FAKE_KEY="ar_live_SECRETTEST9999xyz"
+
+# Platform-specific layout, mirroring scripts/provision.sh: macOS keeps the
+# bundle under "Library/Application Support/AgentReel" and the managed-policy
+# files under "Library/Application Support/{ClaudeCode,Cursor}"; Linux uses
+# "usr/local/lib/agentreel" and "etc/{claude-code,cursor}". The suite runs on
+# both (local macOS, CI ubuntu) and must assert the host's real layout.
+HOST_OS="$(uname -s)"
+if [[ "$HOST_OS" == "Darwin" ]]; then
+  FAKE_PLATFORM_VAL="darwin"
+  BUNDLE_REL="Library/Application Support/AgentReel"
+  CLAUDE_POLICY_REL="Library/Application Support/ClaudeCode/managed-settings.json"
+  CURSOR_POLICY_REL="Library/Application Support/Cursor/hooks.json"
+else
+  FAKE_PLATFORM_VAL="linux"
+  BUNDLE_REL="usr/local/lib/agentreel"
+  CLAUDE_POLICY_REL="etc/claude-code/managed-settings.json"
+  CURSOR_POLICY_REL="etc/cursor/hooks.json"
+fi
 
 PASS=0
 FAIL=0
@@ -341,7 +367,8 @@ run_provision() {
     "STUB_NPM_ROOT=$T/npm-root"
     "STUB_SANDBOX=$T"
     "FAKE_STAGE_ROOT=$T/stage"
-    "STUB_BUNDLE_PREFIX=$T/stage/Library/Application Support/AgentReel"
+    "FAKE_PLATFORM=$FAKE_PLATFORM_VAL"
+    "STUB_BUNDLE_PREFIX=$T/stage/$BUNDLE_REL"
   )
   env -u CLAUDECODE -u CLAUDE_CODE_CHILD_SESSION -u CURSOR_AGENT \
     "${base_env[@]}" ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
@@ -462,7 +489,12 @@ T="$TMPROOT/missing-node"; make_stubs "$T" 1; rm -f "$T/stubs/node"; EXTRA_ENV=(
 run_provision "$T" --dry-run
 expect_exit "$T" 1
 expect_contains "$LAST_OUT" "Node.js >= 20 not found"
-expect_contains "$LAST_OUT" "nodejs.org"
+# Install guidance is platform-specific in provision.sh.
+if [[ "$HOST_OS" == "Darwin" ]]; then
+  expect_contains "$LAST_OUT" "nodejs.org"
+else
+  expect_contains "$LAST_OUT" "NodeSource"
+fi
 
 T="$TMPROOT/old-node"; make_stubs "$T" 1
 EXTRA_ENV=("FAKE_NODE_VERSION=v18.20.4" "AGENTREEL_NODE_FALLBACK_DIRS=$T/empty-dirs")
@@ -519,8 +551,8 @@ if [[ "$npm_calls" == "1" ]] && grep -q '^npm root -g$' "$LAST_LOG"; then
 else
   bad "dry-run made npm calls beyond 'root -g' (count=$npm_calls, see $LAST_LOG)"
 fi
-expect_no_file "$T" "$T/stage/Library/Application Support/AgentReel/lib/node_modules/@agentreel/agent/dist/cli.js"
-expect_no_file "$T" "$T/stage/Library/Application Support/ClaudeCode/managed-settings.json"
+expect_no_file "$T" "$T/stage/$BUNDLE_REL/lib/node_modules/@agentreel/agent/dist/cli.js"
+expect_no_file "$T" "$T/stage/$CLAUDE_POLICY_REL"
 
 # =============================================================================
 printf '── dry run with org key (P0-2) ──\n'
@@ -540,13 +572,13 @@ T="$TMPROOT/happy"; make_stubs "$T" 1; EXTRA_ENV=()
 run_provision "$T" --version 0.2.10 --root "$T/stage"
 expect_exit "$T" 0
 expect_log_has "$T" "$LAST_LOG" "npm install -g @agentreel/agent@0.2.10"
-expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix $T/stage/Library/Application Support/AgentReel @agentreel/agent@0.2.10"
-expect_file "$T" "$T/stage/Library/Application Support/AgentReel/lib/node_modules/@agentreel/agent/dist/cli.js"
+expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix $T/stage/$BUNDLE_REL @agentreel/agent@0.2.10"
+expect_file "$T" "$T/stage/$BUNDLE_REL/lib/node_modules/@agentreel/agent/dist/cli.js"
 expect_log_has "$T" "$LAST_LOG" "managed install --yes --hook-command"
 expect_log_has "$T" "$LAST_LOG" "--root $T/stage"
 expect_log_has "$T" "$LAST_LOG" "doctor"
-expect_file "$T" "$T/stage/Library/Application Support/ClaudeCode/managed-settings.json"
-expect_file "$T" "$T/stage/Library/Application Support/Cursor/hooks.json"
+expect_file "$T" "$T/stage/$CLAUDE_POLICY_REL"
+expect_file "$T" "$T/stage/$CURSOR_POLICY_REL"
 expect_contains "$LAST_OUT" "bundle verified"
 expect_contains "$LAST_OUT" "version:         0.2.10"
 expect_contains "$LAST_OUT" "hook command:"
@@ -554,8 +586,8 @@ expect_contains "$LAST_OUT" "(present)"
 expect_contains "$LAST_OUT" "Machine provisioned"
 # P1-2: chown was issued for the whole prefix, and the materialized tree is
 # mode-checkable and clean (no group/world-writable files).
-expect_log_has "$T" "$LAST_LOG" "chown -R 0:0 $T/stage/Library/Application Support/AgentReel"
-expect_bundle_modes_clean "$T" "$T/stage/Library/Application Support/AgentReel"
+expect_log_has "$T" "$LAST_LOG" "chown -R 0:0 $T/stage/$BUNDLE_REL"
+expect_bundle_modes_clean "$T/stage/$BUNDLE_REL"
 expect_sudo_all_n "$T" "$LAST_LOG"
 
 # =============================================================================
@@ -587,7 +619,8 @@ expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix"
 T="$TMPROOT/rerun-tampered-modes"; make_stubs "$T" 1; EXTRA_ENV=()
 run_provision "$T" --version 0.2.10 --root "$T/stage"
 expect_exit "$T" 0
-evil="$T/stage/Library/Application Support/AgentReel/lib/node_modules/@agentreel/agent/dist/evil.js"
+evil="$T/stage/$BUNDLE_REL/lib/node_modules/@agentreel/agent/dist/evil.js"
+mkdir -p "$(dirname "$evil")"
 echo "tampered" > "$evil"
 chmod 0666 "$evil"
 run_provision "$T" --version 0.2.10 --root "$T/stage"
