@@ -60,9 +60,52 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 
 `agentreel hook` and `agentreel cursor-hook` are internal hook handlers (they read JSON from stdin) and are not for interactive use.
 
+## Enterprise provisioning (MDM)
+
+`scripts/provision.sh` is an idempotent, MDM-pasteable provisioning script (Phase 0 of the enterprise distribution plan). Point a Jamf / Kandji / Intune / Fleet "run script" policy at it (or run it from a terminal) and it, as root:
+
+1. verifies Node ≥ 20 (checking `/usr/local/bin` and `/opt/homebrew/bin` too, because MDM shells have a minimal `PATH`);
+2. installs `@agentreel/agent` globally (`npm install -g @agentreel/agent@<version>`);
+3. installs a self-contained, root-owned copy of the bundle under `/usr/local/lib/agentreel` (Linux) or `/Library/Application Support/AgentReel` (macOS);
+4. runs `agentreel managed install --yes --hook-command "<node> <root-owned bundle>"` so Claude Code and Cursor hooks execute from the root-owned binary (see [docs/managed-settings.md](docs/managed-settings.md));
+5. optionally seeds an org key (`AGENTREEL_API_KEY` — handed to the CLI over stdin, never in argv, never echoed; all output is masked), runs `agentreel doctor`, and prints a summary with the next step.
+
+```bash
+# Fetch the script for review. No release tag ships it yet, so this points at
+# the main branch; production MDM policies must instead fetch from an immutable
+# release tag (the first such tag is upcoming) and verify its checksum, per the
+# script header.
+curl -fsSL https://raw.githubusercontent.com/agentreel/agent/main/scripts/provision.sh -o provision.sh
+bash provision.sh --dry-run
+
+# real run (as root, e.g. from MDM): pin the exact npm version — a real run
+# refuses `latest` (exit 2). Keep the fetched release tag and --version identical.
+bash provision.sh --version 0.2.10
+```
+
+Flags: `--dry-run`, `--version <v>` (overrides env `AGENTREEL_VERSION`; defaults to `latest`, but a real run must pin an exact `x.y.z` — `latest` exits 2 so MDM never installs an unpinned build), `--root <dir>` (stage the root-owned bundle and the managed-policy writes under a directory — image builds and tests; the step-1 global npm install is NOT staged, it uses npm's own prefix; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY` (an empty value is treated as unset — no link attempt), `AGENTREEL_NODE_FALLBACK_DIRS`.
+
+Notes:
+
+- **Org linking is per-user.** `AGENTREEL_API_KEY` links the account the script runs as (root under MDM) and validates the key; each employee still runs `agentreel link` in their own session for attribution until zero-touch enrollment (Phase 2) ships. The script unsets `AGENTREEL_API_KEY` from its environment right at startup (child processes never inherit it) and hands the key to `agentreel link` over **stdin** — never in argv, never visible in `ps` — and masks it in all output. Phase 2 replaces it with single-use enrollment tokens.
+- **Trust anchor.** The script checks every directory in the `node`/`npm`/`sudo` chain up to `/` and refuses a group/world-writable step (someone with write access could swap the binary) unless `--allow-writable-hook` is passed explicitly; trusted system paths win regardless of `PATH` order. If Node lives in a user-writable tree (e.g. Homebrew on Apple Silicon), install it system-wide instead.
+- **npm lifecycle scripts run as root.** Both `npm install` runs execute the package's lifecycle scripts from the registry tarball as root; `--ignore-scripts` is deliberately not used (`better-sqlite3` needs its native binding). Package integrity therefore rests on the exact version pin + TLS only — tarball SHA-256 verification is deferred to release tooling (release tags will publish this script's own `sha256sum`).
+- **sudo.** Running as non-root, the script probes `sudo -n true` once. If sudo would prompt for a password, every privileged step is cleanly SKIPPED — never a hang, never a bare `sudo` — and the summary says to re-run as root.
+- Run the script as a file (the `bash` shebang is honored); don't pipe it into `sh -c`. It needs bash ≥ 3.2 and never requires a TTY.
+- Sandbox tests (stubs only — no real installs, no real sudo): `bash scripts/provision.test.sh` or `pnpm test:provision`.
+
+### Security notes
+
+Residual exposures disclosed rather than fixed in Phase 0:
+
+- **No concurrency lock** — two simultaneous MDM pushes race on the bundle install/chown; your MDM must serialize provisioning runs.
+- **The sudo-pipe stdin fallback is stub-tested only** — the key-on-stdin path through a real passwordless sudo is untested end-to-end; the direct-root MDM path is unaffected.
+- **De-enrolment is partial** — `agentreel uninstall` removes only the user-level hooks in `~/.claude` / `~/.cursor`; the managed `/etc` / `/Library` policy files and the root-owned bundle remain until removed by hand.
+- **A re-push that omits or fails the org key leaves the previously stored key and cached policy in place** — rotation is not automatic; Phase 2 single-use enrollment tokens replace the shared key.
+
 ## Secret scanning (gitleaks)
 
-Pull request CI runs typecheck, tests, and build. Gitleaks also runs on publish. Still run gitleaks locally before you push. The repo config is `.gitleaks.toml`: the default rules, plus one allowlist for the fake secrets in `apps/local-agent/test/*.test.ts`, limited to the `generic-api-key` and `private-key` rules.
+Pull request CI runs typecheck, tests, build, and the provision-script sandbox tests. Gitleaks also runs on publish. Still run gitleaks locally before you push. The repo config is `.gitleaks.toml`: the default rules, plus allowlists for the fake secrets in `apps/local-agent/test/*.test.ts` and the deliberately fake org key in `scripts/provision.test.sh`, limited to the rules that hit them.
 
 ```bash
 # full history, all branches
