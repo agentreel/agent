@@ -30,8 +30,13 @@ import { hasDisallowedNodeOptions } from "./node-options.js";
  *   `env -u`, `env -i`, `env -`, `export HOME=`, `export -n`,
  *   `export -n`, `declare` / `typeset` (including `-n`), `HOME=... claude`),
  *   setting NODE_OPTIONS to anything off the allow list in node-options.ts,
- *   `npm config set node-options`, or writing `node-options` to `~/.npmrc`.
- *   These command-text rules apply only while an
+ *   `npm config set node-options` (flags allowed between `config` and
+ *   `set`) and the `npm set` alias, npm/pnpm/yarn/bun `--userconfig` /
+ *   `--globalconfig` rc redirects, inline `npm_config_node_options=`,
+ *   `npm_config_userconfig=` or `npm_config_globalconfig=` assignments,
+ *   writing `node-options` to `~/.npmrc`, or writing it (in the command
+ *   text) into a shell rc file (`~/.zshrc`, `~/.bashrc` and friends) via
+ *   `>` / `>>` / `2>` / `&>`. These command-text rules apply only while an
  *   enforcing org policy is loaded. The runtime NODE_OPTIONS check in
  *   node-options-runtime.ts is separate, always on, and detection only: the
  *   installed hook command (`env -u NODE_OPTIONS ...`) is what stops a
@@ -40,6 +45,17 @@ import { hasDisallowedNodeOptions } from "./node-options.js";
  * Best effort against string tricks: input is NFKC-normalized and quotes and
  * backslashes are stripped before matching. Every check is a single linear
  * pass (no backtracking regex over user input).
+ *
+ * The npm node-options rules are defense in depth around the hook-command
+ * scrub, not a complete control, and bypasses remain (issue #56): content
+ * that reaches .npmrc or an rc file through another segment or another
+ * program (`echo node-options=... | tee ~/.npmrc`, a heredoc, or
+ * `cat payload >> rc` where the payload file holds the line) is invisible
+ * to a per-segment text check; so is a PowerShell profile, an rc file under
+ * a name outside the known list, or `--userconfig` pointing at a file whose
+ * name does not end in .npmrc when only the file content sets
+ * node-options. Do not treat this layer as the thing that stops a preload;
+ * the installed hook command is still what does that.
  */
 
 export interface SelfProtectMatch {
@@ -53,7 +69,7 @@ export const SELF_PROTECT_NAMES: Record<SelfProtectMatch["rule_id"], string> = {
   SELF003: "uninstalling, pausing, logging out of AgentReel, or running agentreel managed",
   SELF004: "disabling hooks (disableAllHooks or claude --settings)",
   SELF005:
-    "unsetting or overriding HOME, CLAUDE_CONFIG_DIR, CLAUDECODE, CLAUDE_CODE_CHILD_SESSION, CURSOR_AGENT or AGENTREEL_* variables, setting NODE_OPTIONS off the allow list, or setting npm node-options (npm config set or ~/.npmrc)",
+    "unsetting or overriding HOME, CLAUDE_CONFIG_DIR, CLAUDECODE, CLAUDE_CODE_CHILD_SESSION, CURSOR_AGENT or AGENTREEL_* variables, setting NODE_OPTIONS off the allow list, or arming npm node-options (npm config set / npm set, npm_config_* assignments, --userconfig/--globalconfig, ~/.npmrc, or a shell rc file)",
 };
 
 /** Lowercased path fragments that mark a protected file or directory.
@@ -90,6 +106,17 @@ const WRAPPERS = new Set(["sudo", "doas", "command", "exec", "nohup", "time", "n
 const READ_TOOLS = /^(read|read_file|readfile|view|cat|beforereadfile|grep|glob|ls|list_dir|search)$/i;
 
 const ENV_NAMES = /^(HOME|CLAUDE_CONFIG_DIR|CLAUDECODE|CLAUDE_CODE_CHILD_SESSION|CURSOR_AGENT|AGENTREEL_[A-Z0-9_]*)$/;
+
+/**
+ * Shell rc files a login or interactive shell sources (issue #56). Writing
+ * node-options into one of them re-arms a preload on the next shell. The
+ * list is deliberately the common names only; an rc file under another name
+ * is a documented residual bypass, not a reason to widen it further.
+ */
+const SHELL_RC_NAMES = new Set([
+  ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+  ".bashrc", ".bash_profile", ".bash_login", ".profile", ".bash_aliases",
+]);
 
 /** NFKC, then drop quotes and backslash escapes (keeping the escaped char). */
 export function dequoteShell(s: string): string {
@@ -417,14 +444,60 @@ function checkCommand(command: string): SelfProtectMatch | null {
 
     // SELF005: npm (and pnpm/yarn/bun) can inject NODE_OPTIONS into a child
     // from `npm config set node-options` or a `node-options=` line in .npmrc.
+    // Issue #56 closes the practical text bypasses: flags between `config`
+    // and `set` (`npm config --global set ...`), the `npm set` alias, and
+    // the --userconfig / --globalconfig rc redirects. `config get` and
+    // `config delete` are reads and stay allowed.
     if (["npm", "pnpm", "yarn", "bun"].includes(prog)) {
+      let setIdx = -1;
       const cfg = args.indexOf("config");
-      if (cfg >= 0 && args[cfg + 1] === "set") {
-        if (args.slice(cfg + 2).some((a) => /^node-options\b/i.test(a))) return m("SELF005");
+      if (cfg >= 0) {
+        for (let i = cfg + 1; i < args.length; i++) {
+          const a = args[i]!;
+          if (a.startsWith("-")) continue;
+          if (a.toLowerCase() === "set") setIdx = i;
+          break;
+        }
+      } else if (args[0]?.toLowerCase() === "set") {
+        setIdx = 0;
+      }
+      if (setIdx >= 0 && args.slice(setIdx + 1).some((a) => /^node-options\b/i.test(a))) {
+        return m("SELF005");
+      }
+      if (args.some((a) => /^--(userconfig|globalconfig)\b/i.test(a))) return m("SELF005");
+    }
+    // SELF005: npm reads node-options and the rc-file locations from
+    // npm_config_* environment variables (issue #56). An assignment in a
+    // writable segment arms them. Read-only programs (echo, grep, cat) only
+    // name the words, so they stay allowed, like the TEXT_ONLY treatment in
+    // node-options.ts.
+    if (!readOnly) {
+      for (const t of toks) {
+        if (/^(npm_config_node_options|npm_config_userconfig|npm_config_globalconfig)=/i.test(t)) {
+          return m("SELF005");
+        }
       }
     }
     if (!readOnly && /(?:^|[\s/'"])(?:~\/)?\.npmrc\b/i.test(seg) && /node-options/i.test(seg)) {
       return m("SELF005");
+    }
+    // SELF005: writing node-options into a shell rc file re-arms a preload
+    // on the next shell (issue #56). The redirect target must be one of the
+    // known rc files and the segment must mention node-options. Content
+    // written through another program (`cat payload >> rc`) or through a
+    // second segment (`echo ... | tee rc`) is invisible here; documented
+    // residual, see the header.
+    if (!readOnly && /node[-_]options/i.test(seg)) {
+      for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]!;
+        let target: string | undefined;
+        if (/^(2>|&>|>>|>)$/.test(t)) target = toks[i + 1];
+        else {
+          const inline = /^(?:2>|&>|>>|>)(.+)$/.exec(t);
+          if (inline) target = inline[1];
+        }
+        if (target !== undefined && SHELL_RC_NAMES.has(basename(target))) return m("SELF005");
+      }
     }
 
     // SELF003: uninstall, logout, pause.
