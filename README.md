@@ -89,9 +89,19 @@ Notes:
 
 - **Org linking is per-user.** `AGENTREEL_API_KEY` links the account the script runs as (root under MDM) and validates the key; each employee still runs `agentreel link` in their own session for attribution until zero-touch enrollment (Phase 2) ships. The script unsets `AGENTREEL_API_KEY` from its environment right at startup (child processes never inherit it) and hands the key to `agentreel link` over **stdin** — never in argv, never visible in `ps` — and masks it in all output. Phase 2 replaces it with single-use enrollment tokens.
 - **Trust anchor.** The script checks every directory in the `node`/`npm`/`sudo` chain up to `/` and refuses a group/world-writable step (someone with write access could swap the binary) unless `--allow-writable-hook` is passed explicitly; trusted system paths win regardless of `PATH` order. If Node lives in a user-writable tree (e.g. Homebrew on Apple Silicon), install it system-wide instead.
+- **npm lifecycle scripts run as root.** Both `npm install` runs execute the package's lifecycle scripts from the registry tarball as root; `--ignore-scripts` is deliberately not used (`better-sqlite3` needs its native binding). Package integrity therefore rests on the exact version pin + TLS only — tarball SHA-256 verification is deferred to release tooling (release tags will publish this script's own `sha256sum`).
 - **sudo.** Running as non-root, the script probes `sudo -n true` once. If sudo would prompt for a password, every privileged step is cleanly SKIPPED — never a hang, never a bare `sudo` — and the summary says to re-run as root.
 - Run the script as a file (the `bash` shebang is honored); don't pipe it into `sh -c`. It needs bash ≥ 3.2 and never requires a TTY.
 - Sandbox tests (stubs only — no real installs, no real sudo): `bash scripts/provision.test.sh` or `pnpm test:provision`.
+
+### Security notes
+
+Residual exposures disclosed rather than fixed in Phase 0:
+
+- **No concurrency lock** — two simultaneous MDM pushes race on the bundle install/chown; your MDM must serialize provisioning runs.
+- **The sudo-pipe stdin fallback is stub-tested only** — the key-on-stdin path through a real passwordless sudo is untested end-to-end; the direct-root MDM path is unaffected.
+- **De-enrolment is partial** — `agentreel uninstall` removes only the user-level hooks in `~/.claude` / `~/.cursor`; the managed `/etc` / `/Library` policy files and the root-owned bundle remain until removed by hand.
+- **A re-push that omits or fails the org key leaves the previously stored key and cached policy in place** — rotation is not automatic; Phase 2 single-use enrollment tokens replace the shared key.
 
 ## Secret scanning (gitleaks)
 

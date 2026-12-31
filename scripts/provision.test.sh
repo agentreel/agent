@@ -23,9 +23,9 @@
 #                    and the org key never appears; fakes chown; `-n true`
 #                    succeeds unless FAKE_SUDO_PROBE_FAIL=1 simulates a
 #                    password requirement; everything else execs as current user)
-#   - symlinks to the real uname/id/sed/cat/stat/find/dirname/mkdir/chmod so
-#     the script's utilities work with a stub-only PATH (real sudo/node/npm
-#     stay invisible).
+#   - symlinks to the real uname/id/sed/cat/stat/find/dirname/readlink/mkdir/
+#     chmod so the script's utilities work with a stub-only PATH (real
+#     sudo/node/npm stay invisible).
 #
 # Security assertions (from the Phase 0 security review):
 #   - the org key NEVER appears in any stub's argv log (P0-2)
@@ -34,6 +34,10 @@
 #   - a group/world-writable node/npm chain is refused unless
 #     --allow-writable-hook (P1-1); sudo without a working `-n` probe is never
 #     trusted and priv() always uses `sudo -n` (P1-8)
+#   - symlink hardening (P1-A): a symlinked bundle prefix is refused before
+#     any write; a symlinked node/npm/sudo is trusted only when BOTH the
+#     link's and the resolved target's chains are safe and the owner is root
+#     or the invoking user
 #   - bundle trees are mode-checked; a tampered/drifted bundle is reinstalled
 #     or refused (P1-2)
 #   - sandbox-audit edge cases: an untrusted sudo chain is warned about and
@@ -119,6 +123,7 @@ make_stubs() {
   ln -s "$(command -v stat)" "$T/stubs/stat"
   ln -s "$(command -v find)" "$T/stubs/find"
   ln -s "$(command -v dirname)" "$T/stubs/dirname"
+  ln -s "$(command -v readlink)" "$T/stubs/readlink"
   # Utilities the stubs themselves invoke (PATH is stub-only in tests).
   # NOTE: no `true` symlink — `true` is a bash builtin, so `command -v true`
   # yields the name, not a path. The fake sudo handles `-n true` explicitly.
@@ -535,7 +540,7 @@ chmod 0777 "$T/stubs"
 EXTRA_ENV=()
 run_provision "$T" --version 0.2.10 --root "$T/stage" --allow-writable-hook
 expect_exit "$T" 0
-expect_contains "$LAST_OUT" "accepting node in a group/world-writable chain"
+expect_contains "$LAST_OUT" "accepting node from an untrusted location"
 expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
 
 # S5d: the same writable-chain refusal covers the SUDO leg — an untrusted sudo
@@ -558,6 +563,57 @@ expect_exit "$T" 0
 expect_contains "$LAST_OUT" "not trusting it"
 expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
 expect_log_lacks "$T" "$LAST_LOG" "sudo "
+
+# =============================================================================
+printf '── symlink hardening (P1-A) ──\n'
+# (a) A symlinked bundle prefix is refused before anything is written: npm
+# --prefix and chown -R follow symlinks into whatever tree the link points at
+# (a tree a local user may control), and the mode scan would not descend it.
+# Fires in --dry-run too, so the refusal is visible before a real run.
+T="$TMPROOT/symlinked-prefix"; make_stubs "$T" 1
+mkdir -p "$T/stage/$(dirname "$BUNDLE_REL")" "$T/evil-target"
+ln -s "$T/evil-target" "$T/stage/$BUNDLE_REL"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "SYMLINK"
+expect_log_lacks "$T" "$LAST_LOG" "chown"
+expect_log_lacks "$T" "$LAST_LOG" "npm install -g --prefix"
+expect_no_file "$T" "$T/evil-target/lib/node_modules"
+T="$TMPROOT/symlinked-prefix-dry"; make_stubs "$T" 1
+mkdir -p "$T/stage/$(dirname "$BUNDLE_REL")" "$T/evil-target"
+ln -s "$T/evil-target" "$T/stage/$BUNDLE_REL"
+EXTRA_ENV=()
+run_provision "$T" --dry-run --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "SYMLINK"
+expect_log_lacks "$T" "$LAST_LOG" "npm install"
+
+# (b) A node symlink whose resolved target lives in a group/world-writable dir
+# is untrusted: BOTH the link's own chain and the target's chain must be safe
+# (a writable link dir lets the link itself be swapped).
+T="$TMPROOT/symlinked-node"; make_stubs "$T" 1
+mkdir -p "$T/evilbin"
+cp "$T/stubs/node" "$T/evilbin/node"
+chmod 0777 "$T/evilbin"
+rm -f "$T/stubs/node"
+ln -s "$T/evilbin/node" "$T/stubs/node"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "group/world-writable"
+expect_contains "$LAST_OUT" "symlink target"
+# ...and with --allow-writable-hook it is accepted, with the reason printed.
+T="$TMPROOT/symlinked-node-accepted"; make_stubs "$T" 1
+mkdir -p "$T/evilbin"
+cp "$T/stubs/node" "$T/evilbin/node"
+chmod 0777 "$T/evilbin"
+rm -f "$T/stubs/node"
+ln -s "$T/evilbin/node" "$T/stubs/node"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage" --allow-writable-hook
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "accepting node from an untrusted location"
 
 # =============================================================================
 printf '── fallback-dirs-only node/npm ──\n'

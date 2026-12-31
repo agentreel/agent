@@ -72,14 +72,21 @@
 #      else. Windows has no managed-install path — deploy the templates in
 #      docs/managed-settings.md manually.
 #   2. Find Node >= 20 (PATH first, then the fallback dirs) and npm; fail
-#      with install guidance if missing. Then verify the trust anchor: the
-#      directory chain from each binary (node, npm, sudo) up to / must not
-#      contain a group- or world-writable directory (sticky /tmp-style dirs
-#      are exempt — they cannot have existing entries replaced by other
-#      users). A writable chain would let any local user swap the binary the
-#      hooks execute from, so the script REFUSES unless --allow-writable-hook
-#      is passed explicitly. Prefer a system-wide Node (official macOS pkg,
-#      distro package) over a Homebrew/nvm chain.
+#      with install guidance if missing. Then verify the trust anchor: each
+#      binary (node, npm, sudo) must live in a directory chain free of
+#      group- or world-writable steps up to / (sticky /tmp-style dirs are
+#      exempt — they cannot have existing entries replaced by other users);
+#      a symlinked binary must resolve (portable readlink walk — no realpath
+#      needed) to a target whose own chain is equally safe, and the binary
+#      must be owned by root or the invoking user (a foreign uid is refused;
+#      an undetectable uid is not). A writable or foreign-owned binary would
+#      let another local user swap what the hooks execute from, so the script
+#      REFUSES unless --allow-writable-hook is passed explicitly — and that
+#      flag never rescues an untrusted sudo. The root-owned bundle prefix is
+#      likewise refused when it is itself a SYMLINK (npm --prefix / chown -R
+#      would follow it into a tree a local user may control). Prefer a
+#      system-wide Node (official macOS pkg, distro package) over a
+#      Homebrew/nvm chain.
 #   3. `npm install -g @agentreel/agent@<version>` (through sudo -n when not
 #      root) so the `agentreel` command is on PATH; its output is masked.
 #      Skipped when the pinned version already matches AND the existing
@@ -143,6 +150,12 @@
 #     drift). Each release tag must publish `sha256sum scripts/provision.sh`
 #     in its release notes; admins fetch the script from the immutable tag,
 #     verify that checksum, and paste the verified copy into MDM.
+#   - npm lifecycle scripts: both npm install runs execute the package's
+#     lifecycle scripts as root from the registry tarball; --ignore-scripts
+#     is deliberately NOT used (better-sqlite3 needs its native binding).
+#     Package integrity therefore rests on the exact version pin + TLS only —
+#     tarball SHA-256 verification is deferred to release tooling (release
+#     tags publish this script's own sha256sum, per the bullet above).
 # =============================================================================
 # -E (errtrace) so the ERR trap below also fires for failures inside functions
 # and pipelines (emit/mask_secrets); without it `set -e` would exit silently
@@ -387,20 +400,92 @@ dir_chain_writable() {
   return 1
 }
 
+# file_uid <path>: print the numeric uid of <path> (GNU/BSD stat); empty when
+# undeterminable (stat failed) — callers must NOT treat empty as "not root".
+file_uid() {
+  local u=""
+  u="$(stat -c %u "$1" 2>/dev/null || true)"
+  if [[ -z "$u" ]]; then u="$(stat -f %u "$1" 2>/dev/null || true)"; fi
+  printf '%s\n' "$u"
+}
+
+# resolve_path <path>: print the symlink-free final path. Portable symlink
+# resolution WITHOUT realpath / `readlink -f` (absent on macOS/BSD): walk the
+# chain with `readlink`, joining relative targets with the link's own dir;
+# give up after 40 hops (a symlink loop). Exit 1 on failure (nothing printed).
+resolve_path() {
+  local p="$1" target dir hops=0
+  while [[ -L "$p" ]]; do
+    hops=$((hops + 1))
+    (( hops <= 40 )) || return 1
+    target="$(readlink "$p")" || return 1
+    if [[ "$target" == /* ]]; then
+      p="$target"
+    else
+      p="$(dirname "$p")/$target"
+    fi
+  done
+  printf '%s\n' "$p"
+}
+
+# trust_check <bin>: exit 0 = trusted, 1 = untrusted; sets the global
+# TRUST_REASON (a short noun phrase) when untrusted. A binary is trusted only
+# when ALL of:
+#   (a) its own directory chain up to / is writable-safe (rc 1; unsafe OR
+#       unverifiable = untrusted);
+#   (b) it is not an unresolvable symlink (resolve_path failure);
+#   (c) when it IS a symlink, the resolved target's own chain is equally safe
+#       (both chains count: a writable link dir lets the link be swapped);
+#   (d) it is owned by root or the invoking user (root-or-self keeps the
+#       unprivileged stub suite green and enforces root ownership on real
+#       root/MDM runs; a foreign uid is refused; an undetectable uid is not).
+TRUST_REASON=""
+trust_check() {
+  local bin="$1" resolved uid cur drc
+  TRUST_REASON=""
+  drc=0
+  dir_chain_writable "$(dirname "$bin")" || drc=$?
+  if [[ "$drc" != 1 ]]; then
+    TRUST_REASON="lives in a group/world-writable directory chain"
+    return 1
+  fi
+  resolved="$(resolve_path "$bin" || true)"
+  if [[ -z "$resolved" ]]; then
+    TRUST_REASON="is a symlink the script could not resolve"
+    return 1
+  fi
+  if [[ "$resolved" != "$bin" ]]; then
+    drc=0
+    dir_chain_writable "$(dirname "$resolved")" || drc=$?
+    if [[ "$drc" != 1 ]]; then
+      TRUST_REASON="symlink target ($resolved) lives in a group/world-writable directory chain"
+      return 1
+    fi
+  fi
+  uid="$(file_uid "$resolved")"
+  cur="$(id -u 2>/dev/null || true)"
+  if [[ -n "$uid" && -n "$cur" && "$uid" != 0 && "$uid" != "$cur" ]]; then
+    TRUST_REASON="is owned by another user (uid $uid), not root or the invoking user"
+    return 1
+  fi
+  return 0
+}
+
 # --- privilege handling --------------------------------------------------------
 # ELEVATED is set only after a SUCCESSFUL `sudo -n true` probe (never from
 # sudo's mere presence), and priv() always uses `sudo -n` so a step can never
 # block on a password prompt in an MDM/launchd run. sudo itself is not trusted
-# from a bare `command -v`: its directory chain must pass the same writability
-# check as node/npm.
+# from a bare `command -v`: it must pass the same trust_check (directory
+# chain, symlink resolution, ownership) as node/npm — and --allow-writable-hook
+# never makes an untrusted sudo trusted.
 SUDO_BIN=""
 ELEVATED=0
 if [[ "$(id -u)" -eq 0 ]]; then
   ELEVATED=1
 elif command -v sudo >/dev/null 2>&1; then
   sudo_path="$(command -v sudo)"
-  if dir_chain_writable "$(dirname "$sudo_path")"; then
-    warn "sudo ($sudo_path) lives in a group/world-writable directory chain — not trusting it."
+  if ! trust_check "$sudo_path"; then
+    warn "sudo ($sudo_path) is not trusted — $TRUST_REASON; not trusting it."
     warn "A local user could replace sudo and intercept privileged steps. Treat sudo as unavailable."
   elif sudo -n true 2>/dev/null; then
     SUDO_BIN="sudo"
@@ -417,6 +502,7 @@ priv() {
 # --- Node >= 20 detection ------------------------------------------------------
 NODE_BIN=""
 NODE_UNTRUSTED=""
+NODE_UNTRUST_REASON=""
 find_and_check_node() {
   local candidates dir c v major
   local trusted="" untrusted=""
@@ -435,16 +521,18 @@ $dir/node"
       major="${v#v}"
       major="${major%%.*}"
       if [[ "$major" =~ ^[0-9]+$ ]] && [[ "$major" -ge 20 ]]; then
-        # Trust anchor: a version-20+ node in a group/world-writable chain is
-        # only usable when --allow-writable-hook was passed explicitly.
+        # Trust anchor: a version-20+ node outside a trusted location (writable
+        # chain, unsafe symlink target, or foreign owner) is only usable when
+        # --allow-writable-hook was passed explicitly.
         # Trusted candidates win regardless of discovery order, so system dirs
         # (/usr/local/bin, /usr/bin, distro paths) are preferred over a
         # user-writable Homebrew/nvm entry earlier on PATH.
-        # (dir_chain_writable: exit 0 = UNSAFE chain, 1 = safe, 2 = unverifiable.)
-        if ! dir_chain_writable "$(dirname "$c")"; then
+        # (trust_check: exit 0 = trusted, 1 = untrusted; TRUST_REASON set.)
+        if trust_check "$c"; then
           if [[ -z "$trusted" ]]; then trusted="$c"; fi
         elif [[ -z "$untrusted" ]]; then
           untrusted="$c"
+          NODE_UNTRUST_REASON="$TRUST_REASON"
         fi
         continue
       fi
@@ -458,9 +546,9 @@ $dir/node"
   if [[ -n "$untrusted" ]]; then
     if [[ "$ALLOW_WRITABLE_HOOK" == 1 ]]; then
       NODE_BIN="$untrusted"
-      warn "--allow-writable-hook was passed: accepting node in a group/world-writable chain:"
+      warn "--allow-writable-hook was passed: accepting node from an untrusted location:"
       warn "  $untrusted"
-      warn "Any local user in that group (or anyone, for world-writable) could replace it and hijack hook runs."
+      warn "Reason: $NODE_UNTRUST_REASON"
       return 0
     fi
     NODE_UNTRUSTED="$untrusted"
@@ -471,7 +559,7 @@ $dir/node"
 NODE_ERR_CANDIDATE=""
 if ! find_and_check_node; then
   if [[ -n "$NODE_UNTRUSTED" ]]; then
-    err "Node.js >= 20 was found only in a group/world-writable directory chain:"
+    err "Node.js >= 20 was found only in an untrusted location — $NODE_UNTRUST_REASON:"
     err "  $NODE_UNTRUSTED"
     err "Any local user in that group (or anyone, for world-writable) could replace it,"
     err "and hooks execute from it — the root-owned bundle copy would not protect the chain."
@@ -499,6 +587,7 @@ dim "node: $NODE_BIN ($("$NODE_BIN" --version))"
 # chain is refused unless --allow-writable-hook was passed.
 NPM_BIN=""
 NPM_UNTRUSTED=""
+NPM_UNTRUST_REASON=""
 npm_candidates="$(command -v npm 2>/dev/null || true)"
 npm_dirs=()
 IFS=':' read -r -a npm_dirs <<< "$NODE_FALLBACK_DIRS"
@@ -511,11 +600,12 @@ done
 npm_trusted=""
 while IFS= read -r c; do
   if [[ -n "$c" ]]; then
-    # (dir_chain_writable: exit 0 = UNSAFE chain, 1 = safe, 2 = unverifiable.)
-    if ! dir_chain_writable "$(dirname "$c")"; then
+    # (trust_check: exit 0 = trusted, 1 = untrusted; TRUST_REASON set.)
+    if trust_check "$c"; then
       if [[ -z "$npm_trusted" ]]; then npm_trusted="$c"; fi
     elif [[ -z "$NPM_UNTRUSTED" ]]; then
       NPM_UNTRUSTED="$c"
+      NPM_UNTRUST_REASON="$TRUST_REASON"
     fi
   fi
 done <<< "$npm_candidates"
@@ -523,11 +613,12 @@ if [[ -n "$npm_trusted" ]]; then
   NPM_BIN="$npm_trusted"
 elif [[ -n "$NPM_UNTRUSTED" && "$ALLOW_WRITABLE_HOOK" == 1 ]]; then
   NPM_BIN="$NPM_UNTRUSTED"
-  warn "--allow-writable-hook was passed: accepting npm in a group/world-writable chain:"
+  warn "--allow-writable-hook was passed: accepting npm from an untrusted location:"
   warn "  $NPM_UNTRUSTED"
+  warn "Reason: $NPM_UNTRUST_REASON"
 else
   if [[ -n "$NPM_UNTRUSTED" ]]; then
-    err "npm was found only in a group/world-writable directory chain:"
+    err "npm was found only in an untrusted location — $NPM_UNTRUST_REASON:"
     err "  $NPM_UNTRUSTED"
     err "npm runs install steps as root here; a swapped npm would run attacker code as root."
     err "Install a system-wide Node/npm (it ships with Node) so the chain is root-owned,"
@@ -570,13 +661,6 @@ bundle_bad_modes() {
   # Prints every group/world-writable entry under the bundle prefix (empty =
   # clean). Portable across GNU/BSD find (-perm -MODE = all bits set).
   find "$BUNDLE_PREFIX" \( -perm -002 -o -perm -020 \) -print 2>/dev/null || true
-}
-
-file_uid() {
-  local u=""
-  u="$(stat -c %u "$1" 2>/dev/null || true)"
-  if [[ -z "$u" ]]; then u="$(stat -f %u "$1" 2>/dev/null || true)"; fi
-  printf '%s\n' "$u"
 }
 
 bundle_owner_ok() {
@@ -640,6 +724,18 @@ MANAGED_STATE="skipped"
 MANAGED_FAILED=0
 HOOK_COMMAND=""
 if [[ "$ELEVATED" == 1 ]]; then
+  # Symlinked-prefix guard — before ANY write (--dry-run included): npm
+  # --prefix and chown -R FOLLOW symlinks, so a $BUNDLE_PREFIX that is a
+  # symlink would install the root-owned bundle into whatever tree the link
+  # points at — a tree a local user may control — and the post-chown mode
+  # scan would not even descend it. Refuse and change nothing.
+  if [[ -L "$BUNDLE_PREFIX" ]]; then
+    err "Refusing: the bundle prefix $BUNDLE_PREFIX is a SYMLINK."
+    err "npm install --prefix and chown -R would follow it into whatever tree it points at,"
+    err "including a tree a local user may control — the root-owned bundle must not land there."
+    err "Remove the symlink (rm '$BUNDLE_PREFIX'), then re-run."
+    exit 1
+  fi
   if [[ "$SKIP_NPM" == 1 ]]; then
     info "✓ Root-owned bundle already present under $BUNDLE_PREFIX — skipping bundle install."
   else
