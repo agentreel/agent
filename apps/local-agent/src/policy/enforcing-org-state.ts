@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { enforcingOrgStatePath, policyPath } from "../paths.js";
 import type { Policy } from "./types.js";
 
@@ -42,6 +42,64 @@ export function resolveEnforcingOrgStatePath(
 ): string | null {
   if (explicit !== undefined) return explicit;
   return cachePath === policyPath() ? enforcingOrgStatePath() : null;
+}
+
+/**
+ * Platform-relative location of the root-owned second copy of the sticky
+ * state (#72): a copy in a root-owned directory that a normal user cannot
+ * remove, so deleting the user-writable copy does not by itself restore the
+ * #67 fail-open state. Null on platforms without a root-owned system tree
+ * (managed install refuses those platforms anyway).
+ */
+export function systemEnforcingOrgRelPath(platform: NodeJS.Platform): string | null {
+  if (platform === "linux") return join("/etc", "agentreel", "enforcing-org.json");
+  if (platform === "darwin") {
+    return join("/Library", "Application Support", "agentreel", "enforcing-org.json");
+  }
+  return null;
+}
+
+/**
+ * The root-owned copy of the sticky state for a platform and install root.
+ * `root` mirrors managed install's staging root: "/" means the real system,
+ * anything else places the path under it (image builds and tests).
+ */
+export function systemEnforcingOrgStatePath(root = "/", platform: NodeJS.Platform = process.platform): string | null {
+  const rel = systemEnforcingOrgRelPath(platform);
+  if (rel === null) return null;
+  if (root === "/") return rel;
+  return join(resolve(root), rel);
+}
+
+/**
+ * Where the root-owned copy is consulted for a given cache path. An explicit
+ * path (or null to disable) wins. Like the user-writable copy, only the real
+ * policy cache consults the real system location, so `auth` staging files and
+ * tests with their own cache path never read a stray system copy.
+ */
+export function resolveSystemEnforcingOrgStatePath(
+  cachePath: string,
+  explicit?: string | null,
+  root = "/",
+): string | null {
+  if (explicit !== undefined) return explicit;
+  if (cachePath !== policyPath()) return null;
+  return systemEnforcingOrgStatePath(root);
+}
+
+/**
+ * The sticky state the runtime trusts: the user-writable copy when it exists,
+ * otherwise the root-owned copy. Both copies mean "was enforcing" merely by
+ * existing; the user copy is the fresher one whenever it is present (the
+ * root-owned copy is a snapshot staged by an installer run), so it wins.
+ * Trusting the union is deliberate (#72): a user who deletes the
+ * user-writable copy still inherits the root-owned one's "enforcing".
+ */
+export function readEffectiveEnforcingOrgState(
+  statePath: string | null,
+  systemStatePath: string | null,
+): EnforcingOrgState | null {
+  return readEnforcingOrgState(statePath) ?? readEnforcingOrgState(systemStatePath);
 }
 
 const UNREADABLE: EnforcingOrgState = {

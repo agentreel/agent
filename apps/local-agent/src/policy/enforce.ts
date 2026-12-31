@@ -129,6 +129,8 @@ export interface PreExecDeps {
   postRetries?: number;
   /** Sticky enforcing-org state file; see enforcing-org-state.ts. */
   enforcingStatePath?: string | null;
+  /** Root-owned second copy of the sticky state (#72); see enforcing-org-state.ts. */
+  systemEnforcingStatePath?: string | null;
   /** In-hook policy refetch deadline (ms), clamped to POLICY_HOOK_REFETCH_DEADLINE_MS. */
   policyRefetchDeadlineMs?: number;
 }
@@ -240,7 +242,7 @@ export function formatFailClosedMessage(
  * fail closed on its own internal errors. Never throws.
  */
 export function enforcementExpected(
-  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath" | "enforcingStatePath" | "config"> = {},
+  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath" | "enforcingStatePath" | "systemEnforcingStatePath" | "config"> = {},
 ): { expected: boolean; policy: Policy | null } {
   try {
     const loaded = loadForPreExec(deps);
@@ -461,6 +463,9 @@ function loadForPreExec(deps: PreExecDeps): LoadedPolicy {
     cachePath: deps.cachePath,
     guardConfigPath: deps.guardConfigPath,
     ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+    ...(deps.systemEnforcingStatePath !== undefined
+      ? { systemEnforcingStatePath: deps.systemEnforcingStatePath }
+      : {}),
     ...(deps.config
       ? {
           linked: typeof deps.config.apiKey === "string" && deps.config.apiKey.trim().length > 0,
@@ -482,7 +487,7 @@ function loadForPreExec(deps: PreExecDeps): LoadedPolicy {
  */
 export async function boundedPolicyRefetch(
   config: AgentConfig,
-  deps: Pick<PreExecDeps, "cachePath" | "enforcingStatePath" | "fetchImpl" | "policyRefetchDeadlineMs">,
+  deps: Pick<PreExecDeps, "cachePath" | "enforcingStatePath" | "systemEnforcingStatePath" | "fetchImpl" | "policyRefetchDeadlineMs">,
   log: (message: string) => void,
 ): Promise<boolean> {
   const requested = deps.policyRefetchDeadlineMs ?? POLICY_HOOK_REFETCH_DEADLINE_MS;
@@ -501,6 +506,9 @@ export async function boundedPolicyRefetch(
         config,
         ...(deps.cachePath ? { cachePath: deps.cachePath } : {}),
         ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+        ...(deps.systemEnforcingStatePath !== undefined
+          ? { systemEnforcingStatePath: deps.systemEnforcingStatePath }
+          : {}),
         timeoutMs: deadlineMs,
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
         log,

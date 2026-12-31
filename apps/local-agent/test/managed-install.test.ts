@@ -22,7 +22,7 @@ import {
   mergeCursorManagedHooks,
   serializeJson,
 } from "../src/managed/pack.js";
-import { applyManagedInstall, planManagedInstall, underRoot } from "../src/managed/install.js";
+import { applyManagedInstall, planManagedInstall, syncEnforcingMarkerCopy, underRoot } from "../src/managed/install.js";
 import { managedInstallCommand, resolveInvokingUserHome } from "../src/commands/managed.js";
 import { removeCursorUserHooks } from "../src/managed/pack.js";
 import { installClaudeCodeHooks, quotePath } from "../src/hooks/install.js";
@@ -494,5 +494,99 @@ describe("removing AgentReel's entries from the user's ~/.cursor/hooks.json", ()
     it("rejects a relative --user-home", () => {
       expect(() => resolveInvokingUserHome({ ...base, userHome: "home/alice" }, {}, 0, lookup)).toThrow("absolute");
     });
+  });
+});
+
+describe("root-owned copy of the enforcing marker (#72)", () => {
+  const USER = "/home/alice";
+  const userMarkerPath = () => join(underRoot(root, USER), ".local", "state", "agentreel", "enforcing-org.json");
+  const systemMarkerPath = () => join(root, "etc", "agentreel", "enforcing-org.json");
+
+  const STICKY = JSON.stringify({
+    version: 1,
+    org_id: "org_acme",
+    workspace_id: "ws_acme",
+    org_name: "Acme Corp",
+    org_slug: "acme",
+    since: 1764600000000,
+    last_seen_enforce_at: 1764600000000,
+  });
+
+  function seedUserMarker(): void {
+    mkdirSync(dirname(userMarkerPath()), { recursive: true });
+    writeFileSync(userMarkerPath(), STICKY);
+  }
+
+  const run = (opts: Record<string, unknown> = {}) =>
+    managedInstallCommand({ root, hookCommand: HOOK, platform: "linux", ...opts }, { ...quiet(), uid: 1000, env: { HOME: USER } });
+
+  it("stages a root-owned copy from the invoking user's sticky state", () => {
+    seedUserMarker();
+    expect(run()).toBe(0);
+    expect(readFileSync(systemMarkerPath(), "utf8")).toBe(STICKY);
+  });
+
+  it("refreshes an existing root-owned copy on re-run", () => {
+    mkdirSync(dirname(systemMarkerPath()), { recursive: true });
+    writeFileSync(systemMarkerPath(), "stale snapshot");
+    seedUserMarker();
+    expect(run()).toBe(0);
+    expect(readFileSync(systemMarkerPath(), "utf8")).toBe(STICKY);
+  });
+
+  it("dry run reports it would stage and writes nothing", () => {
+    seedUserMarker();
+    expect(run({ dryRun: true })).toBe(0);
+    expect(existsSync(systemMarkerPath())).toBe(false);
+    expect(lines.join("\n")).toContain("would stage a root-owned copy");
+  });
+
+  it("skips quietly when the invoking user has no sticky state", () => {
+    expect(run()).toBe(0);
+    expect(existsSync(systemMarkerPath())).toBe(false);
+    expect(lines.join("\n")).toContain("nothing staged");
+  });
+
+  it("leaves an existing root-owned copy alone when the user has no sticky state", () => {
+    mkdirSync(dirname(systemMarkerPath()), { recursive: true });
+    writeFileSync(systemMarkerPath(), "keep");
+    expect(run()).toBe(0);
+    expect(readFileSync(systemMarkerPath(), "utf8")).toBe("keep");
+  });
+
+  it("syncEnforcingMarkerCopy copies verbatim, mode 0644, root-owned directory 0755", () => {
+    seedUserMarker();
+    const r = syncEnforcingMarkerCopy({ root, platform: "linux", sourcePath: userMarkerPath() });
+    expect(r.action).toBe("staged");
+    expect(r.targetPath).toBe(systemMarkerPath());
+    expect(readFileSync(systemMarkerPath(), "utf8")).toBe(STICKY);
+    expect(statSync(systemMarkerPath()).mode & 0o777).toBe(0o644);
+    expect(statSync(dirname(systemMarkerPath())).mode & 0o777).toBe(0o755);
+  });
+
+  it("syncEnforcingMarkerCopy dry run reports would-stage and writes nothing", () => {
+    seedUserMarker();
+    const r = syncEnforcingMarkerCopy({ root, platform: "linux", sourcePath: userMarkerPath(), dryRun: true });
+    expect(r.action).toBe("would-stage");
+    expect(existsSync(systemMarkerPath())).toBe(false);
+  });
+
+  it("syncEnforcingMarkerCopy skips on platforms without a root-owned system tree", () => {
+    seedUserMarker();
+    // managed install only accepts linux/darwin today; the guard exists so a
+    // future platform without a root-owned tree skips instead of writing.
+    const r = syncEnforcingMarkerCopy({ root, platform: "win32" as unknown as ManagedPlatform, sourcePath: userMarkerPath() });
+    expect(r.action).toBe("skipped");
+    expect(r.reason).toBe("unsupported-platform");
+    expect(existsSync(systemMarkerPath())).toBe(false);
+  });
+
+  it("syncEnforcingMarkerCopy skips when the source state is missing or unresolved", () => {
+    const missing = syncEnforcingMarkerCopy({ root, platform: "linux", sourcePath: join(root, "nope", "enforcing-org.json") });
+    expect(missing.action).toBe("skipped");
+    expect(missing.reason).toBe("no-source-state");
+    const unresolved = syncEnforcingMarkerCopy({ root, platform: "linux", sourcePath: null });
+    expect(unresolved.action).toBe("skipped");
+    expect(unresolved.reason).toBe("no-invoking-user-home");
   });
 });

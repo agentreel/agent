@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as cache from "../src/policy/cache.js";
+import * as stickyState from "../src/policy/enforcing-org-state.js";
 import { fetchPolicy, type FetchPolicyResult } from "../src/policy/fetch.js";
 import { enforcePreExec } from "../src/policy/enforce.js";
 import { setPolicyKeysForTesting } from "../src/policy/pinned-keys.js";
@@ -264,6 +265,31 @@ describe("4. missing signature", () => {
     const r = await fetchWith({ status: 200, body: orgPolicy({ mode: "observe" }) });
     expect(r.status).toBe("invalid_policy");
     expect(load().source).toBe("enforced_lockdown");
+  });
+
+  it("an unsigned observe is refused when only the root-owned copy of the sticky state exists (#72)", async () => {
+    // Deliberate tampering: the user-writable copy is gone, but the
+    // root-owned copy staged by an installer run still records enforcement.
+    // An unsigned observe policy must not be accepted again (#67 fail-open).
+    const systemStatePath = join(dir, "system-enforcing-org.json");
+    stickyState.writeEnforcingOrgState(systemStatePath, orgPolicy(), {
+      signedAt: "2026-12-01T10:00:00.000Z",
+      keyId: TEST_KEY_A.keyId,
+    });
+    const r = await fetchPolicy({
+      config,
+      cachePath,
+      now: () => T0,
+      log: () => {},
+      systemEnforcingStatePath: systemStatePath,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify(orgPolicy({ mode: "observe" })), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    expect(r.status).toBe("invalid_policy");
+    expect(existsSync(cachePath)).toBe(false);
   });
 });
 

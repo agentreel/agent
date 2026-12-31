@@ -43,6 +43,21 @@ Cursor runs every hooks file, not just the highest one, so AgentReel's per-user 
 
 Claude Code needs no cleanup: `allowManagedHooksOnly` already ignores user-level hooks. The uploader keeps running.
 
+### Root-owned copy of the enforcing-org marker
+
+Whenever a verified enforcing org policy is cached, the agent records sticky state in `~/.local/state/agentreel/enforcing-org.json` (user-writable, mode 0600). While that state exists, a missing, truncated or tampered policy cache loads the lockdown policy instead of failing open. Because the user-writable copy can be deleted, `agentreel managed install` also stages a **root-owned second copy** in a system path a normal user cannot remove:
+
+- Linux: `/etc/agentreel/enforcing-org.json`
+- macOS: `/Library/Application Support/agentreel/enforcing-org.json`
+
+The copy is written mode 0644 (every user's agent can read it) inside a 0755 root-owned directory, and it is a verbatim snapshot of the invoking user's state at install time. The runtime trusts the user-writable copy when it exists and the root-owned copy otherwise, so deleting the user-writable copy alone does not reopen the fail-open state: the machine stays locked down and `agentreel doctor` flags the case ("the user-writable copy is gone, but the root-owned copy still records org enforcement").
+
+What the root-owned copy does **not** do:
+
+- It never lifts enforcement. Both copies mean "was enforcing" merely by existing; only a privileged re-run refreshes or removes the root-owned copy, never the user's agent and never a bare `auth`/`logout`.
+- It does not survive a legitimate org release cleanly. When the server switches the org to observe and a newer verified observe policy is cached, the user-writable copy is cleared and enforcement lifts locally, but the root-owned snapshot remains until a privileged re-run. If the policy cache is deleted afterwards, the machine re-locks (fail closed) until it fetches a policy again.
+- While no root-owned copy is staged (managed install has not run yet, or the invoking user's home could not be resolved), deleting the user-writable copy still reopens allow. Staging happens on every `managed install` run, including re-runs; MDM provisioning (`scripts/provision.sh`) does it as part of the enterprise install.
+
 ## Install
 
 **Run these from a normal terminal, not from inside a Claude Code or Cursor agent session.** AgentReel's self-protection guard rules (shipping in a separate change) block agents from writing hook files, the policy cache, `/etc/claude-code/managed-settings.json` and `/etc/cursor/hooks.json`. The installer is your own CLI run by you, not a hook, so the guard does not get in its way. On a real run (not `--dry-run`) the installer also refuses when it can tell an agent is driving it, with three checks that run in this order:

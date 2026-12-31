@@ -27,8 +27,10 @@ export const updateCheckPath = (): string => join(agentreelDir(), "update-check.
  * outside ~/.agentreel so that deleting the policy cache, its sidecars, the
  * whole ~/.agentreel directory, or running `logout` does not remove it.
  */
-export const enforcingOrgStatePath = (): string =>
-  join(homeDir(), ".local", "state", "agentreel", "enforcing-org.json");
+export const enforcingOrgStatePathForHome = (home: string): string =>
+  join(home, ".local", "state", "agentreel", "enforcing-org.json");
+
+export const enforcingOrgStatePath = (): string => enforcingOrgStatePathForHome(homeDir());
 
 export const claudeDir = (): string => join(homeDir(), ".claude");
 export const claudeSettingsPath = (): string => join(claudeDir(), "settings.json");

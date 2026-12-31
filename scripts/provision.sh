@@ -722,6 +722,9 @@ fi
 # --- step 2: root-owned self-contained bundle + managed install ---------------
 MANAGED_STATE="skipped"
 MANAGED_FAILED=0
+# The managed-install command that succeeded, kept so the org-seed step can
+# re-run it after `link` to stage the root-owned enforcing marker (#72).
+MARKER_RESEED_CMD=()
 HOOK_COMMAND=""
 if [[ "$ELEVATED" == 1 ]]; then
   # Symlinked-prefix guard — before ANY write (--dry-run included): npm
@@ -794,6 +797,7 @@ if [[ "$ELEVATED" == 1 ]]; then
     emit "$MANAGED_OUT"
     if [[ "$MANAGED_RC" == 0 ]]; then
       MANAGED_STATE="installed"
+      MARKER_RESEED_CMD=("${MANAGED_CMD[@]}")
     else
       MANAGED_STATE="failed"
       MANAGED_FAILED=1
@@ -819,6 +823,7 @@ else
       emit "$ALLOW_OUT"
       if [[ "$ALLOW_RC" == 0 ]]; then
         MANAGED_STATE="installed (user-writable hook — see warning)"
+        MARKER_RESEED_CMD=("${ALLOW_CMD[@]}")
       else
         MANAGED_STATE="failed"
         MANAGED_FAILED=1
@@ -857,6 +862,20 @@ if [[ -n "$API_KEY" ]]; then
     if [[ "$LINK_RC" == 0 ]]; then
       ORG_STATE="linked for $(id -un 2>/dev/null || echo "uid $(id -u)") (key validated)"
       ORG_NEXT="Each employee still runs \`agentreel link\` once in their own session for per-user attribution (or use Phase 2 zero-touch enrollment when it ships)."
+      # link cached the org policy, which records the account's sticky
+      # enforcing-org state when the org enforces (#72). Re-run the managed
+      # install that succeeded above so its root-owned second copy gets
+      # staged from that state. Idempotent: the managed files already match,
+      # so only the marker sync writes; a missing state stages nothing.
+      if [[ ${#MARKER_RESEED_CMD[@]} -gt 0 ]]; then
+        info "→ Re-running managed install to stage the root-owned enforcing marker…"
+        RESEED_RC=0
+        RESEED_OUT="$(priv "${MARKER_RESEED_CMD[@]}" 2>&1)" || RESEED_RC=$?
+        emit "$RESEED_OUT"
+        if [[ "$RESEED_RC" != 0 ]]; then
+          warn "re-running managed install for the enforcing marker failed (exit $RESEED_RC); the user-writable copy still works."
+        fi
+      fi
     else
       ORG_STATE="link FAILED (exit $LINK_RC) — key not stored"
       ORG_FAILED=1

@@ -12,7 +12,11 @@ import {
   writeCachedPolicyAtomic,
   writePolicyRejectionAtomic,
 } from "./cache.js";
-import { readEnforcingOrgState, resolveEnforcingOrgStatePath } from "./enforcing-org-state.js";
+import {
+  readEnforcingOrgState,
+  resolveEnforcingOrgStatePath,
+  resolveSystemEnforcingOrgStatePath,
+} from "./enforcing-org-state.js";
 import { trustedPolicyKeys } from "./pinned-keys.js";
 import { normalizeEtagToken, verifyPolicySignature } from "./signature.js";
 import {
@@ -65,6 +69,8 @@ export interface FetchPolicyOptions {
   log?: (message: string) => void;
   /** Sticky enforcing-org state file (see enforcing-org-state.ts). */
   enforcingStatePath?: string | null;
+  /** Root-owned second copy of the sticky state (#72, see enforcing-org-state.ts). */
+  systemEnforcingStatePath?: string | null;
 }
 
 function defaultLog(message: string): void {
@@ -105,7 +111,14 @@ export async function fetchPolicy(
     const cached = state && state.verification !== "invalid_signature" ? state.entry : null;
     const cachedVerified = state?.verification === "verified";
     const statePath = resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath);
-    const marker = readEnforcementMarker(cachePath) ?? readEnforcingOrgState(statePath);
+    const systemStatePath = resolveSystemEnforcingOrgStatePath(cachePath, opts.systemEnforcingStatePath);
+    // The enforcement marker gate below must see the root-owned copy too
+    // (#72): deleting the user-writable sticky state alone must not make an
+    // unsigned observe policy acceptable again.
+    const marker =
+      readEnforcementMarker(cachePath) ??
+      readEnforcingOrgState(statePath) ??
+      readEnforcingOrgState(systemStatePath);
     const writeOpts = { enforcingStatePath: statePath };
     // Do not send ?repo= until the policy cache is per-repo; a single global
     // cache cannot safely mix repo-scoped responses across working directories.

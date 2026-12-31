@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -602,6 +602,108 @@ describe("approval deny text renders decided_by", () => {
     );
     const res = await check(FORCE_PUSH, { fetchImpl, installedTimeoutS: 130, onWaiting: () => {} });
     expect(res.message).toContain("denied by admin");
+  });
+});
+
+describe("root-owned second copy of the sticky state (#72)", () => {
+  const systemStatePath = join(testHome, "etc", "agentreel", "enforcing-org.json");
+
+  function writeSystemCopy(p = policy(), signedAt = "2026-12-01T00:00:00.000Z"): void {
+    sticky.writeEnforcingOrgState(systemStatePath, p, { signedAt, keyId: "key_a" });
+  }
+
+  function bothCopies(): Partial<Parameters<typeof enforce.enforcePreExec>[1]> {
+    return { enforcingStatePath: statePath, systemEnforcingStatePath: systemStatePath };
+  }
+
+  beforeEach(() => {
+    rmSync(join(testHome, "etc"), { recursive: true, force: true });
+  });
+
+  it("deleting the user-writable copy, cache and marker still loads lockdown from the system copy", () => {
+    cacheVerified(policy());
+    writeSystemCopy();
+    wipeCacheAndMarker();
+    unlinkSync(statePath); // deliberate local tampering: remove the user-writable copy
+    const loaded = cache.loadEffectivePolicy({ cachePath, guardConfigPath, ...bothCopies(), linked: true });
+    expect(loaded.source).toBe("enforced_lockdown");
+    expect(loaded.lockdownReason).toBe("policy_missing");
+  });
+
+  it("pre-exec denies force push when only the root-owned copy remains", async () => {
+    cacheVerified(policy());
+    writeSystemCopy();
+    wipeCacheAndMarker();
+    unlinkSync(statePath);
+    const res = await check(FORCE_PUSH, { systemEnforcingStatePath: systemStatePath });
+    expect(res.permitted).toBe(false);
+    expect(res.message).toContain("Acme Corp");
+  });
+
+  it("the user-writable copy wins when both copies exist (it is the fresher one)", () => {
+    cacheVerified(policy()); // user copy: Acme, current
+    // A stale snapshot left by an installer run, from a different org.
+    sticky.writeEnforcingOrgState(
+      systemStatePath,
+      { org_id: "org_other", workspace_id: "ws_other", org_name: "Other Org", org_slug: "other" },
+      { signedAt: "2026-11-01T00:00:00.000Z" },
+    );
+    wipeCacheAndMarker();
+    const loaded = cache.loadEffectivePolicy({ cachePath, guardConfigPath, ...bothCopies(), linked: true });
+    expect(loaded.source).toBe("enforced_lockdown");
+    expect(loaded.policy!.org_name).toBe("Acme Corp");
+  });
+
+  it("falls back to the root-owned copy when the user-writable copy is deleted", () => {
+    cacheVerified(policy());
+    sticky.writeEnforcingOrgState(
+      systemStatePath,
+      { org_id: "org_other", workspace_id: "ws_other", org_name: "Other Org", org_slug: "other" },
+      { signedAt: "2026-11-01T00:00:00.000Z" },
+    );
+    wipeCacheAndMarker();
+    unlinkSync(statePath);
+    const loaded = cache.loadEffectivePolicy({ cachePath, guardConfigPath, ...bothCopies(), linked: true });
+    expect(loaded.source).toBe("enforced_lockdown");
+    expect(loaded.policy!.org_name).toBe("Other Org");
+  });
+
+  it("a verified non-enforcing cache clears the user copy but never the system copy", () => {
+    cacheVerified(policy());
+    writeSystemCopy();
+    cacheVerified(policy({ mode: "observe" })); // legitimate release clears the user copy
+    expect(existsSync(statePath)).toBe(false);
+    expect(existsSync(systemStatePath)).toBe(true);
+  });
+
+  it("after a legitimate release the cache stays observe while the system copy remains", async () => {
+    cacheVerified(policy());
+    writeSystemCopy();
+    cacheVerified(policy({ mode: "observe" }));
+    const loaded = cache.loadEffectivePolicy({ cachePath, guardConfigPath, ...bothCopies(), linked: true });
+    expect(loaded.source).toBe("server_cache");
+    expect(loaded.policy!.mode).toBe("observe");
+    expect((await check(FORCE_PUSH, { systemEnforcingStatePath: systemStatePath })).permitted).toBe(true);
+  });
+
+  it("after a legitimate release, deleting the observe cache re-locks through the system copy", async () => {
+    cacheVerified(policy());
+    writeSystemCopy();
+    cacheVerified(policy({ mode: "observe" }));
+    wipeCacheAndMarker();
+    const res = await check(FORCE_PUSH, { systemEnforcingStatePath: systemStatePath });
+    expect(res.permitted).toBe(false);
+  });
+
+  it("with no system copy, deleting the user copy still reopens allow (unchanged behaviour)", async () => {
+    cacheVerified(policy());
+    wipeCacheAndMarker();
+    unlinkSync(statePath);
+    const loaded = cache.loadEffectivePolicy({ cachePath, guardConfigPath, enforcingStatePath: statePath, linked: true });
+    expect(loaded.source).not.toBe("enforced_lockdown");
+    // Unlinked, with nothing recorded: the #67 fail-open behaviour is back
+    // for this machine (a linked machine would instead sit in F2 first-fetch).
+    expect((await check(FORCE_PUSH, { config: unlinkedConfig() })).permitted).toBe(true);
   });
 });
 

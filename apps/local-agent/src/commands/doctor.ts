@@ -1,4 +1,5 @@
 import pc from "picocolors";
+import { existsSync } from "node:fs";
 import {
   getInstalledPreExecTimeoutS,
   getRecordedPreExecTimeoutS,
@@ -35,6 +36,11 @@ import {
   guardConfigPath,
   policyPath,
 } from "../paths.js";
+import {
+  readEnforcingOrgState,
+  resolveEnforcingOrgStatePath,
+  resolveSystemEnforcingOrgStatePath,
+} from "../policy/enforcing-org-state.js";
 import {
   getPolicyCacheAgeMs,
   isPolicyCacheStale,
@@ -77,6 +83,10 @@ export interface DoctorInspectOptions {
   now?: number;
   env?: NodeJS.ProcessEnv;
   nodePinningOpts?: InspectHookNodePinningOptions;
+  /** Sticky enforcing-org state file; injectable for tests (#72). */
+  enforcingStatePath?: string | null;
+  /** Root-owned second copy of the sticky state; injectable for tests (#72). */
+  systemEnforcingStatePath?: string | null;
 }
 
 export interface DoctorReport {
@@ -94,6 +104,21 @@ export interface DoctorReport {
   enforcementActive: boolean;
   /** Set when the org enforces but its cached policy is missing, invalid or edited. */
   lockdownReason: string | null;
+  /**
+   * Which copy of the sticky enforcing-org state the runtime trusts (#72).
+   * `authoritative` is the copy that decides enforcement: the user-writable
+   * one when it exists, the root-owned one otherwise. `userDeleted` is true
+   * when only the root-owned copy remains — deliberate local tampering: the
+   * user-writable copy was removed but org enforcement still records.
+   */
+  enforcingState: {
+    userPath: string | null;
+    userExists: boolean;
+    systemPath: string | null;
+    systemExists: boolean;
+    authoritative: "user" | "system" | "none";
+    userDeleted: boolean;
+  };
   lastRejection: PolicyRejectionRecord | null;
   /** Signature state of the loaded policy (verified, unsigned, none). */
   policySignature: string;
@@ -154,10 +179,31 @@ export interface DoctorReport {
 export function inspectDoctorState(opts: DoctorInspectOptions = {}): DoctorReport {
   const now = opts.now ?? Date.now();
   const cfg = opts.config ?? readConfig();
+  const cachePath = opts.cachePath ?? policyPath();
   const loaded = loadEffectivePolicy({
-    cachePath: opts.cachePath ?? policyPath(),
+    cachePath,
     guardConfigPath: opts.guardConfigPath ?? guardConfigPath(),
+    ...(opts.enforcingStatePath !== undefined ? { enforcingStatePath: opts.enforcingStatePath } : {}),
+    ...(opts.systemEnforcingStatePath !== undefined
+      ? { systemEnforcingStatePath: opts.systemEnforcingStatePath }
+      : {}),
   });
+
+  // Which copy of the sticky enforcing-org state decides enforcement (#72).
+  // Same resolution the runtime uses; reported so doctor can name the
+  // authoritative copy and flag the user-deleted-their-copy case.
+  const userStatePath = resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath);
+  const systemStatePath = resolveSystemEnforcingOrgStatePath(cachePath, opts.systemEnforcingStatePath);
+  const userExists = userStatePath !== null && existsSync(userStatePath);
+  const systemExists = systemStatePath !== null && existsSync(systemStatePath);
+  const enforcingState: DoctorReport["enforcingState"] = {
+    userPath: userStatePath,
+    userExists,
+    systemPath: systemStatePath,
+    systemExists,
+    authoritative: userExists ? "user" : systemExists ? "system" : "none",
+    userDeleted: !userExists && systemExists,
+  };
 
   const policy = loaded.policy;
   let etagAgeMs: number | null = null;
@@ -276,6 +322,7 @@ export function inspectDoctorState(opts: DoctorInspectOptions = {}): DoctorRepor
     capturePaused,
     enforcementActive,
     lockdownReason: loaded.lockdownReason ?? null,
+    enforcingState,
     lastRejection,
     policySignature: describePolicySignature(loaded),
     expectedPreExecTimeoutS,
@@ -407,6 +454,19 @@ export function formatDoctorReport(report: DoctorReport): string {
   if (report.lockdownReason) {
     lines.push(
       `  ${pc.red("!")} lockdown: this org enforces its policy, but the cached policy is ${report.lockdownReason.replace("policy_", "")}. Every built-in rule blocks until \`npx @agentreel/agent auth\` fetches it again.`,
+    );
+  }
+  if (report.enforcingState.userDeleted) {
+    lines.push(
+      `  ${pc.red("!")} enforcing marker: the user-writable copy (${pc.dim(report.enforcingState.userPath ?? "")}) is gone, but the root-owned copy at ${pc.dim(report.enforcingState.systemPath ?? "")} still records org enforcement. Enforcement stays locked down; removing the user copy did not undo it. Re-running \`agentreel managed install\` as root refreshes the root-owned copy.`,
+    );
+  } else if (report.enforcingState.authoritative !== "none") {
+    const which =
+      report.enforcingState.authoritative === "user"
+        ? `user-writable copy (${pc.dim(report.enforcingState.userPath ?? "")})`
+        : `root-owned copy (${pc.dim(report.enforcingState.systemPath ?? "")})`;
+    lines.push(
+      `  enforcing marker: ${which} is authoritative. ${pc.dim("The runtime trusts the user-writable copy when it exists and the root-owned copy otherwise; only a root installer run refreshes or clears the root-owned copy.")}`,
     );
   }
   if (report.lastRejection) {

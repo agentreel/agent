@@ -16,8 +16,10 @@ import { guardConfigPath as defaultGuardConfigPath, policyPath } from "../paths.
 import {
   clearEnforcingOrgState,
   isNotOlderThanState,
+  readEffectiveEnforcingOrgState,
   readEnforcingOrgState,
   resolveEnforcingOrgStatePath,
+  resolveSystemEnforcingOrgStatePath,
   writeEnforcingOrgState,
   type EnforcingOrgState,
 } from "./enforcing-org-state.js";
@@ -684,6 +686,14 @@ export interface LoadPolicyOptions {
    * cache path, disabled (null) for any other cache path.
    */
   enforcingStatePath?: string | null;
+  /**
+   * Root-owned second copy of the sticky state (#72). Default: the real
+   * system location for the real cache path, disabled (null) for any other
+   * cache path. The runtime trusts the user-writable copy when it exists and
+   * the root-owned copy otherwise, so deleting the user-writable copy alone
+   * does not reopen the #67 fail-open state.
+   */
+  systemEnforcingStatePath?: string | null;
   /** Whether an API key is linked. Default: read from config.json. */
   linked?: boolean;
   /** Org display fields for the linked_unfetched policy. Default: config.json. */
@@ -723,7 +733,13 @@ export function loadEffectivePolicy(
   const state = readCachedPolicyState(cachePath);
   const marker = readEnforcementMarker(cachePath);
   const statePath = resolveEnforcingOrgStatePath(cachePath, opts.enforcingStatePath);
-  const sticky = readEnforcingOrgState(statePath);
+  const systemStatePath = resolveSystemEnforcingOrgStatePath(cachePath, opts.systemEnforcingStatePath);
+  // Trust the user-writable copy when it exists, the root-owned copy
+  // otherwise (#72): deleting the user-writable copy alone does not bring
+  // the #67 fail-open state back. Clearing only ever removes the
+  // user-writable copy; the root-owned copy is refreshed or removed by an
+  // installer run, never by the user's agent.
+  const sticky = readEffectiveEnforcingOrgState(statePath, systemStatePath);
   if (marker && !sticky && statePath && typeof marker.verified_key_id === "string") {
     // Upgrade from a marker-only agent: a marker that recorded a verified
     // enforcing policy carries "this org enforces" over to the sticky state,
