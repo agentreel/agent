@@ -868,7 +868,7 @@ describe("remote approval flow", () => {
     expect(res.decision?.approval_status).toBe("offline_allow");
   });
 
-  it("reuses the same decision_id on POST retry and across repeated invocations of the same decision", async () => {
+  it("POST retries of one invocation reuse a single decision_id; a repeated invocation mints a new id instead of replaying (#70)", async () => {
     const policy = makeApprovalPolicy({ expires_s: 30 });
     cache.writeCachedPolicyAtomic(
       { policy, etag: policy.etag, fetched_at: Date.now() },
@@ -924,9 +924,132 @@ describe("remote approval flow", () => {
 
       expect(r1.permitted).toBe(true);
       expect(r2.permitted).toBe(true);
-      // 1st call hit 503 then retried (2 POSTs), 2nd call sent 1 POST -> 3 total, all identical decision_id
+      // 1st call hit 503 then retried: both POSTs share ONE decision_id
+      // (retry idempotency). The 2nd call sent 1 POST with a DIFFERENT
+      // decision_id: repeated invocations never replay the earlier request.
       expect(seenDecisionIds).toHaveLength(3);
-      expect(new Set(seenDecisionIds).size).toBe(1);
+      expect(seenDecisionIds[0]).toBe(seenDecisionIds[1]);
+      expect(seenDecisionIds[2]).not.toBe(seenDecisionIds[0]);
+      expect(new Set(seenDecisionIds).size).toBe(2);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("a second invocation of the same command in one session asks for a fresh approval instead of replaying the first decision (#70)", async () => {
+    const policy = makeApprovalPolicy({ expires_s: 30 });
+    cache.writeCachedPolicyAtomic(
+      { policy, etag: policy.etag, fetched_at: Date.now() },
+      cachePath,
+    );
+
+    // Mirror the server: one row per (requested_by, decision_id); a repeat
+    // POST with the same id replays the existing row's status. Approve the
+    // first distinct decision_id, deny any second one, so a replayed id
+    // would wrongly allow the second invocation.
+    const rows = new Map<string, string>();
+    const seenDecisionIds: string[] = [];
+    const srv = await startMockServer(async (req, res) => {
+      if (req.method === "POST") {
+        const body = JSON.parse(await readRequestBody(req)) as { decision_id: string };
+        seenDecisionIds.push(body.decision_id);
+        const existing = rows.get(body.decision_id);
+        const status = existing ?? (rows.size === 0 ? "approved" : "denied");
+        rows.set(body.decision_id, status);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            approval_id: `apr_${rows.size}`,
+            status,
+            ...(status === "denied" ? { decided_by: "admin@acme.com", reason: "no" } : {}),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      // Same session, same command, same toolUseId: exactly the Cursor
+      // generation_id fallback shape from #70, where the per-turn id repeats.
+      const req = {
+        sessionId: "sess-replay",
+        tool: "cursor" as const,
+        toolName: "Bash",
+        toolUseId: "gen_same_turn",
+        command: "git push --force origin main",
+      };
+      const deps = {
+        cachePath,
+        guardConfigPath,
+        config: makeConfig(srv.url, "ar_live_key"),
+        onWaiting: () => {},
+        recordDecision: () => {},
+        retryDelayMs: 5,
+      };
+
+      const r1 = await enforce.enforcePreExec(req, deps);
+      const r2 = await enforce.enforcePreExec(req, deps);
+
+      // Two distinct approval requests: the first approved, the second
+      // genuinely asked and was denied on its own merits. Under the old
+      // deterministic id the second POST replayed the first approved row
+      // and r2 would have been allowed without asking.
+      expect(r1.permitted).toBe(true);
+      expect(r1.decision?.approval_status).toBe("approved");
+      expect(r2.permitted).toBe(false);
+      expect(r2.decision?.approval_status).toBe("denied");
+      expect(seenDecisionIds).toHaveLength(2);
+      expect(seenDecisionIds[0]).not.toBe(seenDecisionIds[1]);
+    } finally {
+      await srv.close();
+    }
+  });
+
+  it("invocations without any toolUseId still get a distinct decision_id per request (#70)", async () => {
+    const policy = makeApprovalPolicy({ expires_s: 30 });
+    cache.writeCachedPolicyAtomic(
+      { policy, etag: policy.etag, fetched_at: Date.now() },
+      cachePath,
+    );
+
+    const seenDecisionIds: string[] = [];
+    const srv = await startMockServer(async (req, res) => {
+      if (req.method === "POST") {
+        const body = JSON.parse(await readRequestBody(req)) as { decision_id: string };
+        seenDecisionIds.push(body.decision_id);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ approval_id: "apr_notooluseid", status: "approved" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    try {
+      const req = {
+        sessionId: "sess-no-tool-use-id",
+        tool: "claude-code" as const,
+        toolName: "Bash",
+        command: "git push --force origin main",
+      };
+      const deps = {
+        cachePath,
+        guardConfigPath,
+        config: makeConfig(srv.url, "ar_live_key"),
+        onWaiting: () => {},
+        recordDecision: () => {},
+        retryDelayMs: 5,
+      };
+
+      const r1 = await enforce.enforcePreExec(req, deps);
+      const r2 = await enforce.enforcePreExec(req, deps);
+
+      expect(r1.permitted).toBe(true);
+      expect(r2.permitted).toBe(true);
+      expect(seenDecisionIds).toHaveLength(2);
+      expect(seenDecisionIds[0]).not.toBe(seenDecisionIds[1]);
     } finally {
       await srv.close();
     }

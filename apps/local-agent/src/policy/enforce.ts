@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import type { AgentEvent } from "@agentreel/shared-types";
 import {
@@ -311,12 +311,30 @@ export function buildScrubbedApprovalSummary(req: PreExecRequest): string {
   return `${scrubbed.slice(0, MAX_APPROVAL_SUMMARY_CHARS - 3)}...`;
 }
 
+/**
+ * Mints the decision id for ONE policy decision (one hook invocation).
+ *
+ * The id must be unique per decision: the approval server dedupes on
+ * (requested_by, decision_id) so a POST retry with the same id replays the
+ * same approval request, and both the local event store and the server's
+ * policy_rule_hits table key on it. A deterministic id over
+ * (session, rule, tool, toolUseId, summary) therefore replays an earlier
+ * decision whenever a client reuses or omits its per-call id (Cursor falls
+ * back to generation_id, which is per agent turn), silently allowing or
+ * denying a later, different invocation without asking again (#70).
+ *
+ * So every caller passes a fresh per-invocation `requestNonce`; the id stays
+ * stable across POST retries of the SAME invocation because the caller
+ * computes it once and reuses it. Callers must not cache the result across
+ * invocations.
+ */
 export function computeDecisionId(params: {
   sessionId: string;
   ruleId: string;
   tool: PolicyTool;
   toolUseId?: string;
   summary: string;
+  requestNonce: string;
 }): string {
   const hash = createHash("sha256")
     .update(
@@ -326,6 +344,7 @@ export function computeDecisionId(params: {
         params.tool,
         params.toolUseId ?? "",
         params.summary,
+        params.requestNonce,
       ]),
     )
     .digest("hex");
@@ -619,6 +638,7 @@ export async function enforcePreExec(
             tool: req.tool,
             toolUseId: req.toolUseId,
             summary: buildActionSummary(req),
+            requestNonce: randomUUID(),
           }),
           ts,
           session_id: req.sessionId,
@@ -717,12 +737,15 @@ export async function enforcePreExec(
         ? Array.from(new Set([...evalResult.rule_ids, ...evalResult.invalid_rule_ids]))
         : evalResult.rule_ids;
     const summary = buildActionSummary(req);
+    // One nonce per invocation: POST retries of this request reuse the id
+    // (idempotency), a later invocation mints a new one (no replay, #70).
     const decisionId = computeDecisionId({
       sessionId: req.sessionId,
       ruleId: primaryRuleId,
       tool: req.tool,
       toolUseId: req.toolUseId,
       summary,
+      requestNonce: randomUUID(),
     });
 
     const isStaleFailOpen =
