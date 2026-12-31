@@ -52,16 +52,18 @@ that any in-process check sees nothing. This was confirmed on the built
 bundle for `--require`, `-r` and `--import`.
 
 So the hook commands that `agentreel init` and `agentreel managed install`
-write drop `NODE_OPTIONS` and `npm_config_node_options` before Node starts.
-`npx` and `bunx` prefixes also get `--node-options=` (empty), because npm
-would otherwise inject `NODE_OPTIONS` from `~/.npmrc` or
-`npm_config_node_options` after `env -u NODE_OPTIONS` alone:
+write drop `NODE_OPTIONS`, `npm_config_node_options` and `NPM_CONFIG_NODE_OPTIONS`
+before Node starts, and also unset `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and
+`BASH_ENV` so they are not inherited by the hook process or anything it starts.
+`npx`, `bunx`, `npm exec` and `pnpm dlx` prefixes also get `--node-options=`
+(empty), because npm or pnpm would otherwise inject `NODE_OPTIONS` from
+`~/.npmrc` or `npm_config_node_options` after `env -u NODE_OPTIONS` alone:
 
 | Host | Installed command |
 | --- | --- |
-| macOS, Linux | `env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS <agentreel> hook <Event>` (Cursor: `cursor-hook <event>`). An `npx` or `bunx` prefix also gets `--node-options=`. |
+| macOS, Linux | `env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV <agentreel> hook <Event>` (Cursor: `cursor-hook <event>`). An `npx`, `bunx`, `npm exec` or `pnpm dlx` prefix also gets `--node-options=`. |
 | Windows, Claude Code | The same POSIX `env -u` form, with the hook entry's `shell` field set to `"bash"`. Claude Code's default host shell on Windows is Git Bash when Git is installed. The older `cmd /d /s /c "set NODE_OPTIONS=&& ..."` form is mis-tokenized there: a path with spaces breaks the command, and `/d` `/s` `/c` can be path-mangled, which would block every PreToolUse and stop lifecycle capture. If bash is missing, PreToolUse fails closed via `onFailure: "block"`. |
-| Windows, Cursor | PowerShell 7 (`pwsh`) via `-File`: set `$OutputEncoding` and `[Console]::InputEncoding` / `OutputEncoding` to UTF-8 with no BOM, `Remove-Item Env:NODE_OPTIONS`, `Env:npm_config_node_options` and `Env:NPM_CONFIG_NODE_OPTIONS`, then `$input |` the prefix and `cursor-hook` event. `& node` does not inherit PowerShell's stdin, so `$input` has to be piped. Cursor has no hook `shell` field; the desktop app runs hooks through PowerShell. The windows-latest job proves this form with `pwsh -File` and the hook JSON opened as stdin. Windows PowerShell 5.1 hangs when stdin is redirected, until the hook timeout (130s for pre-exec), then fails closed. `powershell -Command` and Node `spawnSync` `input` also hang. No real Cursor-on-Windows launch was tested. |
+| Windows, Cursor | PowerShell 7 (`pwsh`) via `-File`: set `$OutputEncoding` and `[Console]::InputEncoding` / `OutputEncoding` to UTF-8 with no BOM, `Remove-Item Env:NODE_OPTIONS`, `Env:npm_config_node_options`, `Env:NPM_CONFIG_NODE_OPTIONS`, `Env:LD_PRELOAD`, `Env:DYLD_INSERT_LIBRARIES` and `Env:BASH_ENV`, then `$input |` the prefix and `cursor-hook` event. `& node` does not inherit PowerShell's stdin, so `$input` has to be piped. Cursor has no hook `shell` field; the desktop app runs hooks through PowerShell. The windows-latest job proves this form with `pwsh -File` and the hook JSON opened as stdin. Windows PowerShell 5.1 hangs when stdin is redirected, until the hook timeout (130s for pre-exec), then fails closed. `powershell -Command` and Node `spawnSync` `input` also hang. No real Cursor-on-Windows launch was tested. |
 
 A preload set in `NODE_OPTIONS` never loads in the hook process. If `env`
 or PowerShell cannot be started the command fails: Claude Code PreToolUse
@@ -87,16 +89,25 @@ Limits:
   real Cursor-on-Windows launch was tested. Windows PowerShell 5.1 hangs
   when stdin is redirected, until the hook timeout (130s for pre-exec),
   then fails closed, so it is not used in that job.
-- Only `NODE_OPTIONS`, `npm_config_node_options` and
-  `NPM_CONFIG_NODE_OPTIONS` are scrubbed (plus `--node-options=` for
-  `npx` / `bunx`). A shell rc file (`bashrc` and friends) or
+- The scrubbed variables are `NODE_OPTIONS`, `npm_config_node_options`,
+  `NPM_CONFIG_NODE_OPTIONS`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and
+  `BASH_ENV` (plus `--node-options=` for `npx` / `bunx` / `npm exec` /
+  `pnpm dlx` prefixes). A shell rc file (`bashrc` and friends) or
   `launchctl setenv` can put `NODE_OPTIONS` back depending on how the
   host starts the shell; that is a known follow-up, not claimed coverage.
-  `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES` and `BASH_ENV` are out of scope
-  for this wrapper: they can still inject code into `env` or the hook
-  process, and are not unset. Other ways to run code in a process the
-  agent starts, such as a modified `PATH` or `node` binary, are also out
-  of scope.
+  The `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` / `BASH_ENV` unsets stop
+  those variables reaching the hook process and anything it starts, but
+  they cannot undo an injection that already happened before the wrapper
+  ran: `LD_PRELOAD` and `DYLD_INSERT_LIBRARIES` load into `env` itself
+  (and into the host shell that started it), and a hostile `BASH_ENV` is
+  sourced by the host shell before it runs the hook command line at all.
+  Those earlier stages are out of scope. `yarn dlx` prefixes are not
+  scrubbed: yarn berry rejects `--node-options` (clipanion "Invalid
+  option name", exit 1) and never reads a node-options config from
+  `.npmrc`, so there is nothing to neutralize and the flag would only
+  break the command. Other ways to run code in a process the agent
+  starts, such as a modified `PATH` or `node` binary, are also out of
+  scope.
 
 ## The runtime self-check is detection only
 

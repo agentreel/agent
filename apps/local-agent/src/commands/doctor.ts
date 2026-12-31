@@ -452,7 +452,7 @@ export function formatDoctorReport(report: DoctorReport): string {
     lines.push(
       "",
       pc.yellow(
-        `  warning:        installed hook commands for ${hosts.join(", ")} do not drop NODE_OPTIONS before Node starts, so a preload in NODE_OPTIONS can still run first. Run \`npx @agentreel/agent init\` to rewrite them.`,
+        `  warning:        installed hook commands for ${hosts.join(", ")} do not drop NODE_OPTIONS and the other preload variables (LD_PRELOAD, DYLD_INSERT_LIBRARIES, BASH_ENV) before Node starts, so a preload in NODE_OPTIONS can still run first. Run \`npx @agentreel/agent init\` to rewrite them.`,
       ),
     );
   }

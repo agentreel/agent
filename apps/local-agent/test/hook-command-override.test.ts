@@ -187,7 +187,7 @@ describe("init and managed install apply the override", () => {
     expect(command).toContain(quotePath(intended));
     expect(hookCommandBinaryPath(command)).toBe(intended);
     // The raw path must appear only inside the single quotes quotePath added.
-    expect(command).toContain(`env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ${quotePath(intended)} hook PreToolUse`);
+    expect(command).toContain(`env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV ${quotePath(intended)} hook PreToolUse`);
     const doctor = inspectDoctorState({
       cachePath: join(dir, "policy.json"),
       guardConfigPath: join(dir, "guard-config.json"),
