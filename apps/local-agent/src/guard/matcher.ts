@@ -94,7 +94,7 @@ export function matchRuleNormalized(rule: Rule, context: MatchContext): Finding 
   if (type !== "command" && type !== "db-operation") return null;
   const cmd = context.command;
   if (!cmd) return null;
-  for (const variant of commandVariants(cmd)) {
+  for (const variant of commandVariants(cmd, context.cwd)) {
     const hit = matchRule(rule, { ...context, command: variant });
     if (hit) {
       const scrubbed = scrubString(cmd);

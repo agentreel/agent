@@ -3,20 +3,35 @@
  * installed into Claude Code and Cursor hook files, including the managed
  * pack (src/managed/pack.ts).
  *
- * Every installed hook command starts by removing NODE_OPTIONS and
- * npm_config_node_options from the environment of the process that runs
- * AgentReel, in a program that is not Node:
+ * Every installed hook command starts by removing NODE_OPTIONS,
+ * npm_config_node_options, LD_PRELOAD, DYLD_INSERT_LIBRARIES and BASH_ENV
+ * from the environment of the process that runs AgentReel, in a program
+ * that is not Node:
  *
  *   POSIX / Claude on Windows (shell: "bash"):
- *     env -u NODE_OPTIONS -u npm_config_node_options <prefix> <sub> <event>
- *     When <prefix> is npx or bunx, also pass --node-options= so npm/bun
- *     cannot inject NODE_OPTIONS from ~/.npmrc or npm_config_node_options
- *     after the env -u.
+ *     env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS
+ *       -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV <prefix> <sub> <event>
+ *     When <prefix> starts with npx, bunx, npm exec or pnpm dlx, also pass
+ *     --node-options= so npm/pnpm/bun cannot inject NODE_OPTIONS from
+ *     ~/.npmrc or npm_config_node_options after the env -u. yarn dlx is
+ *     deliberately not scrubbed: yarn berry rejects --node-options (exit 1,
+ *     clipanion "Invalid option name") and never reads a node-options config
+ *     from .npmrc, so there is nothing to neutralize and the flag would only
+ *     break the command. See docs/threat-model.md.
  *
  *   Cursor on Windows (Cursor runs hook commands through PowerShell; it
  *   has no shell field):
- *     Remove-Item Env:NODE_OPTIONS / Env:npm_config_node_options, then
- *     the prefix and subcommand.
+ *     Remove-Item Env:NODE_OPTIONS / Env:npm_config_node_options /
+ *     Env:NPM_CONFIG_NODE_OPTIONS / Env:LD_PRELOAD / Env:DYLD_INSERT_LIBRARIES
+ *     / Env:BASH_ENV, then the prefix and subcommand.
+ *
+ * The LD_PRELOAD, DYLD_INSERT_LIBRARIES and BASH_ENV unsets (issue #57)
+ * stop those variables reaching the hook process and anything it starts.
+ * They cannot undo an injection that already happened before the wrapper
+ * runs: LD_PRELOAD and DYLD_INSERT_LIBRARIES load into `env` itself (and
+ * into the host shell that started it), and a hostile BASH_ENV is sourced
+ * by the host shell before it runs the hook command line at all. Those
+ * earlier stages stay out of scope, as documented in docs/threat-model.md.
  *
  * This is the only place the preload bypass can be closed. Node applies
  * NODE_OPTIONS (--require, -r, --import, --loader) before any application
@@ -40,14 +55,22 @@
 export const SCRUBBED_ENV_VAR = "NODE_OPTIONS";
 export const SCRUBBED_NPM_CONFIG_VAR = "npm_config_node_options";
 
-const POSIX_WRAPPER = `env -u ${SCRUBBED_ENV_VAR} -u ${SCRUBBED_NPM_CONFIG_VAR} -u NPM_CONFIG_NODE_OPTIONS `;
+/**
+ * The wrapper before the LD_PRELOAD / DYLD_INSERT_LIBRARIES / BASH_ENV
+ * unsets (issue #57). Installed commands that use it are missing those
+ * unsets: doctor flags them and users must re-run `agentreel init`.
+ */
+const POSIX_WRAPPER_NODE_OPTIONS = `env -u ${SCRUBBED_ENV_VAR} -u ${SCRUBBED_NPM_CONFIG_VAR} -u NPM_CONFIG_NODE_OPTIONS `;
+const POSIX_WRAPPER = `${POSIX_WRAPPER_NODE_OPTIONS}-u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV `;
 const POSIX_WRAPPER_LEGACY = `env -u ${SCRUBBED_ENV_VAR} `;
 const WINDOWS_CMD_WRAPPER_HEAD = `cmd /d /s /c "set ${SCRUBBED_ENV_VAR}=&& `;
 /** UTF-8 with no BOM, so non-ASCII hook JSON is not decoded as the system ANSI code page. */
 const PS_ENCODING =
   "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; ";
-const PS_UNSET =
+const PS_UNSET_NODE_OPTIONS =
   "Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue; Remove-Item Env:npm_config_node_options -ErrorAction SilentlyContinue; Remove-Item Env:NPM_CONFIG_NODE_OPTIONS -ErrorAction SilentlyContinue; ";
+const PS_UNSET =
+  `${PS_UNSET_NODE_OPTIONS}Remove-Item Env:LD_PRELOAD -ErrorAction SilentlyContinue; Remove-Item Env:DYLD_INSERT_LIBRARIES -ErrorAction SilentlyContinue; Remove-Item Env:BASH_ENV -ErrorAction SilentlyContinue; `;
 const PS_UNSET_LEGACY =
   "Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue; Remove-Item Env:npm_config_node_options -ErrorAction SilentlyContinue; ";
 const PS_WRAPPER = `${PS_ENCODING}${PS_UNSET}`;
@@ -66,9 +89,14 @@ export function hookHostForSubcommand(subcommand: string): HookHost {
   return subcommand === "cursor-hook" ? "cursor" : "claude";
 }
 
-/** End index of the first prefix token in the original string, including quotes. */
+/** End index of the first token in the original string, including quotes. */
 export function firstTokenEnd(input: string): number {
-  let i = 0;
+  return tokenEnd(input, 0);
+}
+
+/** End index of the token at or after `from` in the original string. */
+function tokenEnd(input: string, from: number): number {
+  let i = from;
   while (i < input.length && /\s/.test(input[i]!)) i++;
   let inSingle = false;
   let inDouble = false;
@@ -100,14 +128,39 @@ export function firstTokenEnd(input: string): number {
   return i;
 }
 
-/** Insert `--node-options=` after the first token, keeping that token's quoting. */
+/** End index of the second token in the original string, including quotes. */
+function secondTokenEnd(input: string): number {
+  return tokenEnd(input, firstTokenEnd(input));
+}
+
+/**
+ * How many leading tokens form the launcher prefix of a package that takes
+ * `--node-options=`: 1 for `npx` / `bunx`, 2 for `npm exec` / `pnpm dlx`,
+ * 0 for anything else. `yarn dlx` is deliberately absent: yarn berry
+ * rejects --node-options (clipanion "Invalid option name", exit 1) and does
+ * not read a node-options config from .npmrc at all, so the flag would
+ * break the command without neutralizing anything.
+ */
+function launcherPrefixTokens(tokens: string[]): number {
+  if (tokens.length === 0) return 0;
+  const base = basename(tokens[0]!);
+  if (/^(npx|bunx)(\.cmd|\.exe)?$/i.test(base)) return 1;
+  if (tokens.length >= 2) {
+    const sub = tokens[1]!.toLowerCase();
+    if (/^npm(\.cmd|\.exe)?$/i.test(base) && sub === "exec") return 2;
+    if (/^pnpm(\.cmd|\.exe)?$/i.test(base) && sub === "dlx") return 2;
+  }
+  return 0;
+}
+
+/** Insert `--node-options=` after the launcher prefix, keeping its quoting. */
 export function applyNpxNodeOptionsFlag(prefix: string): string {
   const tokens = tokenize(prefix);
   if (tokens.length === 0) return prefix;
   if (tokens.some((t) => t === "--node-options=" || t.startsWith("--node-options="))) return prefix;
-  const base = basename(tokens[0]!);
-  if (!/^(npx|bunx)(\.cmd|\.exe)?$/i.test(base)) return prefix;
-  const end = firstTokenEnd(prefix);
+  const n = launcherPrefixTokens(tokens);
+  if (n === 0) return prefix;
+  const end = n === 1 ? firstTokenEnd(prefix) : secondTokenEnd(prefix);
   return `${prefix.slice(0, end)} --node-options=${prefix.slice(end)}`;
 }
 
@@ -267,15 +320,21 @@ function isPowerShellScrub(command: string): boolean {
     c.startsWith(PS_ENCODING) &&
     c.includes("UTF8Encoding") &&
     c.includes("Remove-Item Env:NODE_OPTIONS") &&
-    c.includes("Remove-Item Env:npm_config_node_options")
+    c.includes("Remove-Item Env:npm_config_node_options") &&
+    c.includes("Remove-Item Env:NPM_CONFIG_NODE_OPTIONS") &&
+    c.includes("Remove-Item Env:LD_PRELOAD") &&
+    c.includes("Remove-Item Env:DYLD_INSERT_LIBRARIES") &&
+    c.includes("Remove-Item Env:BASH_ENV")
   );
 }
 
 function isPosixScrub(command: string): boolean {
   const c = command.trimStart();
-  // Must drop NODE_OPTIONS, npm_config_node_options, and the uppercase
-  // NPM_CONFIG_NODE_OPTIONS form. Legacy wrappers without the uppercase
-  // unset are not enough on case-sensitive hosts.
+  // Must drop NODE_OPTIONS, npm_config_node_options, the uppercase
+  // NPM_CONFIG_NODE_OPTIONS form, and the LD_PRELOAD / DYLD_INSERT_LIBRARIES
+  // / BASH_ENV unsets (issue #57). Legacy wrappers without the uppercase
+  // unset are not enough on case-sensitive hosts; wrappers without the
+  // preload-variable unsets are flagged for migration.
   return c.startsWith(POSIX_WRAPPER);
 }
 
@@ -286,9 +345,12 @@ function commandTokens(command: string): string[] {
 }
 
 function isNpxPrefixCommand(command: string): boolean {
-  const tokens = commandTokens(command);
-  const base = tokens[0] ? basename(tokens[0]) : "";
-  return /^(npx|bunx)(\.cmd|\.exe)?$/i.test(base);
+  // A command whose prefix is a launcher that takes --node-options= must
+  // carry the flag to count as scrubbed (see launcherPrefixTokens). yarn
+  // dlx is not a launcher here: the flag is rejected by yarn berry and
+  // yarn does not read node-options from .npmrc, so a yarn dlx hook
+  // command with the env wrapper is already as scrubbed as it can be.
+  return launcherPrefixTokens(commandTokens(command)) > 0;
 }
 
 function hasNodeOptionsFlag(command: string): boolean {
@@ -307,30 +369,36 @@ export function isScrubbedHookCommand(command: string): boolean {
 /**
  * The command without the scrub wrapper, so callers that look for the hook
  * binary (self-protect, managed path checks) see the program path first.
- * Commands that are not wrapped are returned unchanged.
+ * Commands that are not wrapped are returned unchanged. Wrapper generations
+ * are checked longest first: every older wrapper is a prefix of the current
+ * one, so an older installed command still strips down to its program (the
+ * binary is still protected until the user re-runs `agentreel init`).
  */
 export function stripHookScrubWrapper(command: string): string {
   const raw = command.trimStart();
-  if (raw.startsWith(POSIX_WRAPPER)) return raw.slice(POSIX_WRAPPER.length);
-  if (raw.startsWith(`env -u ${SCRUBBED_ENV_VAR} -u ${SCRUBBED_NPM_CONFIG_VAR} `)) {
-    return raw.slice(`env -u ${SCRUBBED_ENV_VAR} -u ${SCRUBBED_NPM_CONFIG_VAR} `.length);
+  const posixHeads = [
+    POSIX_WRAPPER,
+    POSIX_WRAPPER_NODE_OPTIONS,
+    `env -u ${SCRUBBED_ENV_VAR} -u ${SCRUBBED_NPM_CONFIG_VAR} `,
+    `env -u ${SCRUBBED_NPM_CONFIG_VAR} -u ${SCRUBBED_ENV_VAR} `,
+    POSIX_WRAPPER_LEGACY,
+  ];
+  for (const head of posixHeads) {
+    if (raw.startsWith(head)) return raw.slice(head.length);
   }
-  if (raw.startsWith(`env -u ${SCRUBBED_NPM_CONFIG_VAR} -u ${SCRUBBED_ENV_VAR} `)) {
-    return raw.slice(`env -u ${SCRUBBED_NPM_CONFIG_VAR} -u ${SCRUBBED_ENV_VAR} `.length);
-  }
-  if (raw.startsWith(POSIX_WRAPPER_LEGACY)) return raw.slice(POSIX_WRAPPER_LEGACY.length);
   if (raw.startsWith(WINDOWS_CMD_WRAPPER_HEAD)) {
     const rest = raw.slice(WINDOWS_CMD_WRAPPER_HEAD.length);
     return rest.endsWith('"') ? rest.slice(0, -1) : rest;
   }
   let rest = raw;
   if (rest.startsWith(PS_ENCODING)) rest = rest.slice(PS_ENCODING.length);
-  if (rest.startsWith(PS_UNSET) || rest.startsWith(PS_UNSET_LEGACY)) {
-    const head = rest.startsWith(PS_UNSET) ? PS_UNSET : PS_UNSET_LEGACY;
-    return rest
-      .slice(head.length)
-      .replace(/^\$input\s*\|\s*/, "")
-      .replace(/^&\s+/, "");
+  for (const head of [PS_UNSET, PS_UNSET_NODE_OPTIONS, PS_UNSET_LEGACY]) {
+    if (rest.startsWith(head)) {
+      return rest
+        .slice(head.length)
+        .replace(/^\$input\s*\|\s*/, "")
+        .replace(/^&\s+/, "");
+    }
   }
   return command;
 }

@@ -81,6 +81,51 @@ describe("applySecretFileSkip", () => {
     const c = { cwd: repo, tool_input: { command: "cat .env.sample" }, tool_response: { stdout: "x" } };
     expect(applySecretFileSkip(c)).toBe(c);
   });
+
+  it("blanks a command with a bare key name inside a credential directory (issue #53)", () => {
+    const keyHome = mkdtempSync(join(tmpdir(), "ar-secret-ssh-"));
+    const sshDir = join(keyHome, ".ssh");
+    mkdirSync(sshDir, { recursive: true });
+    writeFileSync(join(sshDir, "id_rsa"), "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    const out = applySecretFileSkip({
+      cwd: sshDir,
+      tool_input: { command: "cat id_rsa" },
+      tool_response: { stdout: "-----BEGIN OPENSSH PRIVATE KEY-----" },
+    }) as Record<string, any>;
+    expect(JSON.stringify(out)).not.toContain("BEGIN OPENSSH");
+    expect(out.secret_file_skipped).toBe(true);
+  });
+
+  it("blanks a bare key name only when the cwd is a credential directory (issue #53)", () => {
+    // `cat id_rsa` with cwd inside ~/.ssh names the key; the same command
+    // in a project directory does not.
+    const sshDir = mkdtempSync(join(tmpdir(), "ar-secret-ssh-cwd-"));
+    const realSsh = join(sshDir, ".ssh");
+    mkdirSync(realSsh, { recursive: true });
+    const withCwd = { cwd: realSsh, tool_input: { command: "cat id_rsa" } };
+    const out = applySecretFileSkip(withCwd) as Record<string, any>;
+    expect(out.secret_file_skipped).toBe(true);
+    const withoutCwd = { cwd: repo, tool_input: { command: "cat id_rsa" } };
+    expect(applySecretFileSkip(withoutCwd)).toBe(withoutCwd);
+  });
+
+  it("follows a symlinked bare key name (issue #53)", () => {
+    // The command names `id_rsa`, which is a symlink to a real ~/.ssh key.
+    // The capture side resolves through the symlink, like the dotted branch.
+    const keyHome = mkdtempSync(join(tmpdir(), "ar-secret-keyhome-"));
+    mkdirSync(join(keyHome, ".ssh"), { recursive: true });
+    const realKey = join(keyHome, ".ssh", "id_ed25519");
+    writeFileSync(realKey, "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+    const linkDir = mkdtempSync(join(tmpdir(), "ar-secret-linkdir-"));
+    symlinkSync(realKey, join(linkDir, "id_rsa"));
+    const out = applySecretFileSkip({
+      cwd: linkDir,
+      tool_input: { command: "cat id_rsa" },
+      tool_response: { stdout: "-----BEGIN OPENSSH PRIVATE KEY-----" },
+    }) as Record<string, any>;
+    expect(JSON.stringify(out)).not.toContain("BEGIN OPENSSH");
+    expect(out.secret_file_skipped).toBe(true);
+  });
 });
 
 describe("Claude Code hook capture", () => {

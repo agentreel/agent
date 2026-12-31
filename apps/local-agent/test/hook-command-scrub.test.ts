@@ -58,7 +58,8 @@ describe("quotePath", () => {
 });
 
 describe("buildHookCommand", () => {
-  const posixScrub = "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ";
+  const posixScrub =
+    "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV ";
 
   it("POSIX: drops NODE_OPTIONS and npm_config_node_options with env -u before the program", () => {
     expect(buildHookCommand(BIN, "hook", "PreToolUse", "linux")).toBe(
@@ -87,6 +88,9 @@ describe("buildHookCommand", () => {
     expect(cmd).toContain("Remove-Item Env:NODE_OPTIONS");
     expect(cmd).toContain("Remove-Item Env:npm_config_node_options");
     expect(cmd).toContain("Remove-Item Env:NPM_CONFIG_NODE_OPTIONS");
+    expect(cmd).toContain("Remove-Item Env:LD_PRELOAD");
+    expect(cmd).toContain("Remove-Item Env:DYLD_INSERT_LIBRARIES");
+    expect(cmd).toContain("Remove-Item Env:BASH_ENV");
     expect(cmd).toContain("$input | & 'C:\\Program Files\\agentreel\\cli.js'");
     expect(cmd).toContain("cursor-hook beforeShellExecution");
     expect(cmd).not.toContain("cmd /d");
@@ -108,6 +112,64 @@ describe("buildHookCommand", () => {
       posixScrub + "npx --node-options= -y @agentreel/agent hook Stop",
     );
     expect(isScrubbedHookCommand(posixScrub + "npx -y @agentreel/agent hook Stop")).toBe(false);
+  });
+
+  it("adds --node-options= for npm exec and pnpm dlx prefixes", () => {
+    expect(applyNpxNodeOptionsFlag("npm exec -y @agentreel/agent")).toBe(
+      "npm exec --node-options= -y @agentreel/agent",
+    );
+    expect(applyNpxNodeOptionsFlag("pnpm dlx @agentreel/agent")).toBe(
+      "pnpm dlx --node-options= @agentreel/agent",
+    );
+    expect(applyNpxNodeOptionsFlag("npm.cmd exec -y @agentreel/agent")).toBe(
+      "npm.cmd exec --node-options= -y @agentreel/agent",
+    );
+    expect(buildHookCommand("npm exec -y @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "npm exec --node-options= -y @agentreel/agent hook Stop",
+    );
+    expect(buildHookCommand("pnpm dlx @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "pnpm dlx --node-options= @agentreel/agent hook Stop",
+    );
+    // Without the flag these prefixes are not scrubbed, so doctor flags
+    // them for migration.
+    expect(isScrubbedHookCommand(posixScrub + "npm exec -y @agentreel/agent hook Stop")).toBe(false);
+    expect(isScrubbedHookCommand(posixScrub + "pnpm dlx @agentreel/agent hook Stop")).toBe(false);
+    expect(
+      isScrubbedHookCommand(posixScrub + "npm exec --node-options= -y @agentreel/agent hook Stop"),
+    ).toBe(true);
+    expect(
+      isScrubbedHookCommand(posixScrub + "pnpm dlx --node-options= @agentreel/agent hook Stop"),
+    ).toBe(true);
+  });
+
+  it("does not insert --node-options= for yarn dlx: yarn berry rejects the flag", () => {
+    // Verified against yarn 4.9.2: `yarn dlx --node-options= ...` exits 1
+    // (clipanion: "Invalid option name"), and the yarn bundle never reads a
+    // node-options config from .npmrc, so the flag would only break the
+    // command. See docs/threat-model.md.
+    expect(applyNpxNodeOptionsFlag("yarn dlx @agentreel/agent")).toBe("yarn dlx @agentreel/agent");
+    expect(buildHookCommand("yarn dlx @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "yarn dlx @agentreel/agent hook Stop",
+    );
+    expect(isScrubbedHookCommand(posixScrub + "yarn dlx @agentreel/agent hook Stop")).toBe(true);
+  });
+
+  it("keeps quoting when inserting --node-options= into a quoted two-token launcher", () => {
+    expect(
+      applyNpxNodeOptionsFlag('"C:\\Program Files\\nodejs\\npm.cmd" exec -y @agentreel/agent'),
+    ).toBe('"C:\\Program Files\\nodejs\\npm.cmd" exec --node-options= -y @agentreel/agent');
+    expect(applyNpxNodeOptionsFlag("'/tmp/np dir/pnpm' dlx @agentreel/agent")).toBe(
+      "'/tmp/np dir/pnpm' dlx --node-options= @agentreel/agent",
+    );
+  });
+
+  it("Cursor on Windows keeps npm exec and pnpm dlx prefixes and their flag", () => {
+    const npmCmd = buildHookCommand("npm exec -y @agentreel/agent", "cursor-hook", "beforeShellExecution", "win32");
+    expect(npmCmd).toContain("'npm' 'exec' '--node-options=' '-y' '@agentreel/agent'");
+    expect(isScrubbedHookCommand(npmCmd)).toBe(true);
+    const pnpmCmd = buildHookCommand("pnpm dlx @agentreel/agent", "cursor-hook", "beforeShellExecution", "win32");
+    expect(pnpmCmd).toContain("'pnpm' 'dlx' '--node-options=' '@agentreel/agent'");
+    expect(isScrubbedHookCommand(pnpmCmd)).toBe(true);
   });
 
   it("keeps quoting when inserting --node-options= into an npx prefix with spaces", () => {
@@ -171,8 +233,30 @@ describe("buildHookCommand", () => {
     expect(isScrubbedHookCommand(`env ${BIN} hook Stop`)).toBe(false);
   });
 
+  it("still strips the older wrappers to the binary, but does not count them as scrubbed", () => {
+    // Every wrapper generation before the LD_PRELOAD / DYLD_INSERT_LIBRARIES
+    // / BASH_ENV unsets (issue #57) is a migration target, but the binary
+    // inside it must stay discoverable so self-protect keeps protecting it.
+    const g2 = `env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ${BIN} hook Stop`;
+    expect(isScrubbedHookCommand(g2)).toBe(false);
+    expect(hookCommandBinaryPath(g2)).toBe(BIN);
+    const g1 = `env -u NODE_OPTIONS -u npm_config_node_options ${BIN} hook Stop`;
+    expect(isScrubbedHookCommand(g1)).toBe(false);
+    expect(hookCommandBinaryPath(g1)).toBe(BIN);
+    const g0 = `env -u NODE_OPTIONS ${BIN} hook Stop`;
+    expect(isScrubbedHookCommand(g0)).toBe(false);
+    expect(hookCommandBinaryPath(g0)).toBe(BIN);
+    const psG2 =
+      "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false; " +
+      "Remove-Item Env:NODE_OPTIONS -ErrorAction SilentlyContinue; Remove-Item Env:npm_config_node_options -ErrorAction SilentlyContinue; " +
+      "Remove-Item Env:NPM_CONFIG_NODE_OPTIONS -ErrorAction SilentlyContinue; $input | " + BIN;
+    expect(isScrubbedHookCommand(psG2)).toBe(false);
+    expect(stripHookScrubWrapper(psG2)).toBe(BIN);
+  });
+
   it("recognizes newly quoted and existing unquoted or double-quoted installs", () => {
-    const posixScrub = "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ";
+    const posixScrub =
+      "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV ";
     const quoted = buildHookCommand(quotePath(BIN), "hook", "Stop", "linux");
     expect(quoted).toBe(posixScrub + "'/usr/local/bin/agentreel' hook Stop");
     expect(isScrubbedHookCommand(quoted)).toBe(true);
@@ -324,7 +408,7 @@ describe("doctor reports hook commands that do not scrub NODE_OPTIONS", () => {
     expect(formatDoctorReport(after)).not.toContain("NODE_OPTIONS");
   });
 
-  it("is quiet for existing scrubbed unquoted commands and for newly single-quoted commands", () => {
+  it("flags the pre-#57 wrapper for migration, then rewrites it on reinstall", () => {
     const dir = mkdtempSync(join(home, "doctor-quoted-"));
     const claudeSettingsPath = join(dir, ".claude", "settings.json");
     const cursorHooksPath = join(dir, ".cursor", "hooks.json");
@@ -336,7 +420,7 @@ describe("doctor reports hook commands that do not scrub NODE_OPTIONS", () => {
       systemCursorHooksPath: join(dir, "no-system.json"),
       config: { apiBaseUrl: "http://127.0.0.1:1", schemaVersion: 1 } as never,
     };
-    const posixScrub = "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ";
+    const legacyScrub = "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ";
     mkdirSync(dirname(claudeSettingsPath), { recursive: true });
     writeFileSync(
       claudeSettingsPath,
@@ -346,16 +430,20 @@ describe("doctor reports hook commands that do not scrub NODE_OPTIONS", () => {
             {
               matcher: ".*",
               __agentreel: CLAUDE_HOOK_MARKER,
-              hooks: [{ type: "command", command: `${posixScrub}${BIN} hook PreToolUse`, timeout: 130, onFailure: "block" }],
+              hooks: [{ type: "command", command: `${legacyScrub}${BIN} hook PreToolUse`, timeout: 130, onFailure: "block" }],
             },
           ],
         },
       }),
     );
+    // The wrapper before the LD_PRELOAD / DYLD_INSERT_LIBRARIES / BASH_ENV
+    // unsets (issue #57) is a legacy install: doctor reports it for
+    // migration. The binary is still discovered through the legacy wrapper
+    // (self-protect keeps protecting it) until the installers rewrite it.
     const legacy = inspectDoctorState(common);
-    expect(legacy.hookScrub.needsMigration).toBe(false);
-    expect(legacy.hookScrub.claude).toEqual({ entries: 1, unscrubbed: 0 });
-    expect(formatDoctorReport(legacy)).not.toContain("NODE_OPTIONS");
+    expect(legacy.hookScrub.needsMigration).toBe(true);
+    expect(legacy.hookScrub.claude).toEqual({ entries: 1, unscrubbed: 1 });
+    expect(formatDoctorReport(legacy)).toContain("LD_PRELOAD");
 
     installClaudeCodeHooks(quotePath(BIN), { settingsPath: claudeSettingsPath });
     installCursorHooks(quotePath(BIN), cursorHooksPath, { systemHooksPath: common.systemCursorHooksPath });

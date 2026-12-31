@@ -1,4 +1,4 @@
-import { isSecretFileResolved } from "../guard/secret-paths.js";
+import { isBareSecretName, isSecretFileResolved } from "../guard/secret-paths.js";
 import { isSecretPath as isSecretShellWord } from "../guard/shell-normalize.js";
 
 /**
@@ -58,10 +58,19 @@ function collectPaths(obj: Obj | undefined): string[] {
 /** True when a shell command names a credential file (`cat .env`, `curl -d @.env`). */
 export function commandTouchesSecretFile(command: string, cwd?: string): boolean {
   for (const word of command.split(/[\s;'"`|&<>()]+/)) {
-    if (!word || word.indexOf(".") < 0) continue;
-    if (isSecretShellWord(word)) return true;
-    const bare = word.replace(/^@/, "").replace(/^-[^=]*=/, "");
-    if (bare && isSecretFileResolved(bare, { cwd })) return true;
+    if (!word) continue;
+    if (word.indexOf(".") >= 0) {
+      if (isSecretShellWord(word)) return true;
+      const bare = word.replace(/^@/, "").replace(/^-[^=]*=/, "");
+      if (bare && isSecretFileResolved(bare, { cwd })) return true;
+      continue;
+    }
+    // Bare credential names (issue #53): `cat id_rsa` with cwd ~/.ssh names
+    // ~/.ssh/id_rsa. Shape-gate first, then resolve against cwd with the
+    // same realpath check as the dotted branch, so a symlink counts too.
+    if (cwd !== undefined && isBareSecretName(word) && isSecretFileResolved(word, { cwd })) {
+      return true;
+    }
   }
   return false;
 }

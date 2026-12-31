@@ -115,7 +115,7 @@ describe("managed pack builders", () => {
       timeout: 130,
       onFailure: "block",
     });
-    expect(win("hook", "PreToolUse")).toContain("env -u NODE_OPTIONS -u npm_config_node_options");
+    expect(win("hook", "PreToolUse")).toContain("env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV");
     expect(win("hook", "PreToolUse")).not.toContain("cmd /d");
     const cursor = buildCursorManagedHooks({ hookCommand: HOOK, platform: "win32" });
     expect(cursor.beforeShellExecution![0]).toEqual({
@@ -125,6 +125,8 @@ describe("managed pack builders", () => {
     });
     expect(win("cursor-hook", "beforeShellExecution")).toContain("Remove-Item Env:NODE_OPTIONS");
     expect(win("cursor-hook", "beforeShellExecution")).toContain("Remove-Item Env:npm_config_node_options");
+    expect(win("cursor-hook", "beforeShellExecution")).toContain("Remove-Item Env:LD_PRELOAD");
+    expect(win("cursor-hook", "beforeShellExecution")).toContain("Remove-Item Env:BASH_ENV");
     expect(win("cursor-hook", "beforeShellExecution")).not.toContain("cmd /d");
   });
 

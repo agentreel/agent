@@ -265,16 +265,34 @@ describe("linear built-in rules: 32KB padded inputs are fast", () => {
   });
 
   it("scanSession on padded commands finishes with real results, not scan_timeout", () => {
+    // This test is about results, not speed: a tight wall-clock budget on a
+    // shared CI runner measures the runner. The scan gets a generous deadline
+    // here, so the only way to see scan_timeout is a super-linear blow-up (the
+    // old cubic regexes took seconds at 4KB). How much work the scan does per
+    // input is pinned deterministically by the native tests above; the
+    // production deadline and its fail-closed behavior are unchanged.
+    const GENEROUS_DEADLINE_MS = 30_000;
     for (const [label, { cmd }] of Object.entries(PADDED)) {
       const lines: string[] = [];
       const t0 = performance.now();
-      const summary = scanSession("s", [ev(cmd)], undefined, { log: (m) => lines.push(m) });
+      const summary = scanSession("s", [ev(cmd)], undefined, {
+        deadlineMs: GENEROUS_DEADLINE_MS,
+        log: (m) => lines.push(m),
+      });
       const ms = performance.now() - t0;
       expect(summary.timedOut, label).toBeUndefined();
       expect(lines, label).toEqual([]);
       expect(summary.findings.some((f) => f.reason === "scan_timeout"), label).toBe(false);
-      expect(ms, label).toBeLessThan(80);
+      expect(ms, label).toBeLessThan(5_000);
     }
+    // And a real match on a padded command is still found.
+    const summary = scanSession(
+      "s",
+      [ev("git push -f" + " ".repeat(N))],
+      undefined,
+      { deadlineMs: GENEROUS_DEADLINE_MS },
+    );
+    expect(summary.findings.some((f) => f.ruleId === "GIT001")).toBe(true);
   });
 
   it("the policy evaluator no longer reports eval_timeout on padded commands", () => {

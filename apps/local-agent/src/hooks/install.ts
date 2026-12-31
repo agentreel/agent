@@ -76,9 +76,9 @@ function buildHookEntry(
   hookCommandPrefix: string,
   preExecTimeoutS: number,
 ): HookEntry {
-  // Final command shape: `env -u NODE_OPTIONS -u npm_config_node_options
-  // <prefix> hook <Event>` (Claude on Windows also sets shell: "bash"),
-  // see hook-command.ts. Claude Code settings.json uses timeout in seconds.
+  // Final command shape: the scrubbed `env -u NODE_OPTIONS ...` wrapper
+  // from hook-command.ts around `<prefix> hook <Event>` (Claude on Windows
+  // also sets shell: "bash"). Claude Code settings.json uses timeout in seconds.
   const invocation = buildHookInvocation(hookCommandPrefix, "hook", event);
   return {
     type: "command",

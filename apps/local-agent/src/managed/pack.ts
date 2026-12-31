@@ -86,8 +86,10 @@ export interface BuildOptions {
   hookCommand: string;
   preExecTimeoutS?: number;
   /**
-   * How to wrap hook commands to drop NODE_OPTIONS before Node starts.
-   * linux and darwin use `env -u NODE_OPTIONS -u npm_config_node_options`.
+   * How to wrap hook commands to drop NODE_OPTIONS and the other preload
+   * variables (LD_PRELOAD, DYLD_INSERT_LIBRARIES, BASH_ENV) before Node
+   * starts. linux and darwin use the POSIX `env -u` form from
+   * hooks/hook-command.ts.
    * win32 Claude uses that POSIX form with `shell: "bash"`; win32 Cursor
    * uses the PowerShell form. Defaults to process.platform. `agentreel
    * managed install` still supports only linux and darwin, and always

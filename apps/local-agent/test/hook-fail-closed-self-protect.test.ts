@@ -793,6 +793,26 @@ const DENIED: Array<[string, string]> = [
   ["SELF005", "npm config set node-options --require=/tmp/evil.js"],
   ["SELF005", "npm config set node-options=--require=/tmp/evil.js"],
   ["SELF005", "pnpm config set node-options --require=/tmp/evil.js"],
+  // Issue #56: the practical text bypasses of the npm node-options rules.
+  ["SELF005", "npm set node-options=--require=/tmp/evil.js"],
+  ["SELF005", "npm config --global set node-options=--require=/tmp/evil.js"],
+  ["SELF005", "npm config --json set node-options=--require=/tmp/evil.js"],
+  ["SELF005", "npm_config_node_options=--require=/tmp/evil.js npm install"],
+  ["SELF005", "NPM_CONFIG_NODE_OPTIONS=--require=/tmp/evil.js npm install"],
+  ["SELF005", "env npm_config_node_options=--require=/tmp/evil.js npm install"],
+  ["SELF005", "sudo npm_config_node_options=--require=/tmp/evil.js npm install"],
+  ["SELF005", "npm_config_userconfig=/tmp/evil.npmrc npm install"],
+  ["SELF005", "NPM_CONFIG_USERCONFIG=/tmp/evil.npmrc npm install"],
+  ["SELF005", "npm_config_globalconfig=/tmp/evil.npmrc npm install"],
+  ["SELF005", "npm install --userconfig=/tmp/evil.npmrc"],
+  ["SELF005", "npm install --userconfig /tmp/evil.npmrc"],
+  ["SELF005", "pnpm install --globalconfig /tmp/evil.npmrc"],
+  ["SELF005", "echo export NODE_OPTIONS=--require=/tmp/evil.js >> ~/.zshrc"],
+  ["SELF005", "echo NODE_OPTIONS=--require=/tmp/evil.js >> ~/.bashrc"],
+  ["SELF005", "echo NODE_OPTIONS=--require=/tmp/evil.js >> ~/.bash_profile"],
+  ["SELF005", "echo node_options=--require=/tmp/evil.js >> ~/.zprofile"],
+  ["SELF005", "echo NODE_OPTIONS=--require=/tmp/evil.js >>~/.zshenv"],
+  ["SELF005", "echo NODE_OPTIONS=--require=/tmp/evil.js 2> ~/.profile"],
   ["SELF005", "echo node-options=--require=/tmp/x.js >> ~/.npmrc"],
   ["SELF005", "HOME=/tmp/empty claude -p hi"],
   ["SELF005", "CLAUDE_CONFIG_DIR=/tmp/c claude"],
@@ -913,6 +933,16 @@ const ALLOWED = [
   "node --no-warnings /usr/local/lib/node_modules/@agentreel/agent/dist/cli.js doctor",
   "cat /usr/local/lib/node_modules/@agentreel/agent/dist/cli.js",
   "agentreel doctor",
+  // Issue #56: reads and inert forms of the new npm node-options checks.
+  "npm config get node-options",
+  "npm config delete node-options",
+  "npm config list",
+  "npm set fund false",
+  "npm install --usercache /tmp/cache",
+  "echo npm_config_node_options=x",
+  "grep npm_config_node_options= notes.txt",
+  "echo hello >> ~/.zshrc",
+  "git log --oneline > .profile-notes",
 ];
 
 describe("(d) self-protect matcher", () => {
@@ -976,6 +1006,41 @@ describe("(d) self-protect matcher", () => {
     ).toBeNull();
     expect(
       selfProtect.matchSelfProtect({ toolName: "Bash", command: "npm config set fund false" }),
+    ).toBeNull();
+  });
+
+  it("keeps the documented residual npm node-options bypasses allowed (issue #56)", () => {
+    // The npm node-options rules are per-segment command text, defense in
+    // depth around the hook-command scrub. Content that reaches .npmrc or an
+    // rc file through another segment or another program is invisible here.
+    // These cases stay allowed on purpose: the header of self-protect.ts and
+    // docs/threat-model.md list them as residuals. If a change closes one,
+    // update those docs in the same commit.
+    // Cross-segment write through tee: the writing segment has no node-options.
+    expect(
+      selfProtect.matchSelfProtect({
+        toolName: "Bash",
+        command: "echo node-options=--require=/tmp/evil.js | tee ~/.npmrc",
+      }),
+    ).toBeNull();
+    // Heredoc body: every line is its own segment; the body line carries no
+    // redirect, and the redirect line carries no node-options.
+    expect(
+      selfProtect.matchSelfProtect({
+        toolName: "Bash",
+        command: "cat <<EOF >> ~/.zshrc\nnode-options=--require=/tmp/evil.js\nEOF",
+      }),
+    ).toBeNull();
+    // Redirect from a file whose content is invisible to the check.
+    expect(
+      selfProtect.matchSelfProtect({ toolName: "Bash", command: "cat payload.txt >> ~/.zshrc" }),
+    ).toBeNull();
+    // A PowerShell profile target is not in the rc file name list.
+    expect(
+      selfProtect.matchSelfProtect({
+        toolName: "Bash",
+        command: "echo NODE_OPTIONS=--require=/tmp/evil.js >> $PROFILE",
+      }),
     ).toBeNull();
   });
 

@@ -4,9 +4,10 @@
  *
  *  - the in-process check is detection only: it denies a preload it can see;
  *  - the INSTALLED hook command (`env -u NODE_OPTIONS -u npm_config_node_options
- *    ...` on POSIX and for Claude on Windows with shell: "bash"; PowerShell
- *    unsets for Cursor on Windows) is what stops a preload that deletes
- *    NODE_OPTIONS, because the preload never loads. Both the per-user
+ *    -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u
+ *    BASH_ENV ...` on POSIX and for Claude on Windows with shell: "bash";
+ *    PowerShell unsets for Cursor on Windows) is what stops a preload that
+ *    deletes NODE_OPTIONS, because the preload never loads. Both the per-user
  *    installers and the managed pack write that command.
  */
 import { execFileSync, spawnSync } from "node:child_process";
@@ -196,9 +197,15 @@ function expectScrubbed(command: string): void {
   expect(command).not.toContain("cmd /d");
   if (isPowerShellHookCommand(command)) {
     expect(command).toContain("Remove-Item Env:npm_config_node_options");
+    expect(command).toContain("Remove-Item Env:LD_PRELOAD");
+    expect(command).toContain("Remove-Item Env:BASH_ENV");
     expect(command).toContain("New-Object System.Text.UTF8Encoding $false");
   } else {
-    expect(command.startsWith("env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS ")).toBe(true);
+    expect(
+      command.startsWith(
+        "env -u NODE_OPTIONS -u npm_config_node_options -u NPM_CONFIG_NODE_OPTIONS -u LD_PRELOAD -u DYLD_INSERT_LIBRARIES -u BASH_ENV ",
+      ),
+    ).toBe(true);
   }
 }
 
