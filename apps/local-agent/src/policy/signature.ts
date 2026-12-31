@@ -50,7 +50,8 @@ function hasLoneSurrogate(s: string): boolean {
   return false;
 }
 
-function ownDataProp(obj: object, key: PropertyKey): unknown {
+/** Exported for release-statement.ts (#73): the same own-property read the policy verifier uses. */
+export function ownDataProp(obj: object, key: PropertyKey): unknown {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   return desc && "value" in desc ? desc.value : undefined;
 }

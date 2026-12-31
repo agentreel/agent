@@ -111,8 +111,14 @@ program
 program
   .command("logout")
   .description("clear local credentials")
-  .action(async () => {
-    await logoutCommand();
+  .option(
+    "--release-statement <path>",
+    "server-recorded org release statement (#73): a signed file that clears the enforcing marker; an unverified one refuses the logout",
+  )
+  .action(async (opts: { releaseStatement?: string }) => {
+    await logoutCommand(
+      opts.releaseStatement !== undefined ? { releaseStatementPath: opts.releaseStatement } : {},
+    );
   });
 
 program
@@ -189,8 +195,14 @@ managed
   .option("--no-cursor", "skip the Cursor enterprise hooks file")
   .option("--yes", "allow a real run when stdin is not a terminal (never overrides the agent-session checks)")
   .option("--allow-user-writable-hook", "install even if the hook binary or a parent directory is writable by a non-root user (prints a warning)")
-  .action((opts: { dryRun?: boolean; root?: string; hookCommand?: string; platform?: string; userHome?: string; allowUserWritableHook?: boolean; yes?: boolean; claude?: boolean; cursor?: boolean }) => {
-    const code = managedInstallCommand(opts);
+  .option(
+    "--release-statement <path>",
+    "server-recorded org release statement (#73): a signed file that removes the root-owned enforcing marker; an unverified one refuses the run",
+  )
+  .action((opts: { dryRun?: boolean; root?: string; hookCommand?: string; platform?: string; userHome?: string; allowUserWritableHook?: boolean; yes?: boolean; claude?: boolean; cursor?: boolean; releaseStatement?: string }) => {
+    const code = managedInstallCommand(
+      opts.releaseStatement !== undefined ? { ...opts, releaseStatementPath: opts.releaseStatement } : opts,
+    );
     if (code !== 0) process.exitCode = code;
   });
 

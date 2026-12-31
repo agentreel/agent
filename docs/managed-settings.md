@@ -58,6 +58,23 @@ What the root-owned copy does **not** do:
 - It does not survive a legitimate org release cleanly. When the server switches the org to observe and a newer verified observe policy is cached, the user-writable copy is cleared and enforcement lifts locally, but the root-owned snapshot remains until a privileged re-run. If the policy cache is deleted afterwards, the machine re-locks (fail closed) until it fetches a policy again.
 - While no root-owned copy is staged (managed install has not run yet, or the invoking user's home could not be resolved), deleting the user-writable copy still reopens allow. Staging happens on every `managed install` run, including re-runs; MDM provisioning (`scripts/provision.sh`) does it as part of the enterprise install.
 
+### Clearing the marker: server-recorded release (#73)
+
+The lockdown is meant to be hard to exit locally, so neither `logout` nor deleting files clears it on its own. The supported way out is a **server-recorded release**: the org records the release on the server, and the server signs a release statement with the same Ed25519 policy key. The agent verifies the statement against its pinned org keys (and requires the statement's `org_id` to match the marker) before clearing anything:
+
+```bash
+# Clears the user-writable copy (needs no root). Warns if the root-owned
+# copy still records enforcement.
+agentreel logout --release-statement release.json
+
+# Clears the root-owned copy (needs root, as with any managed install run).
+sudo agentreel managed install --release-statement release.json
+```
+
+- A statement that does not verify (bad signature, wrong org, malformed, missing file) refuses the whole command and changes nothing.
+- `managed install --release-statement` also skips re-staging the root copy that run, so the release is not undone immediately. Until the user clears their own copy (`logout --release-statement`), a later plain `managed install` run would stage the root copy again from the user's state — the command prints that warning.
+- The statement format is `{version: 1, type: "agentreel.org_release", org_id, org_name?, released_by, released_at, reason?, signature}` where `signature` is `{alg: "Ed25519", key_id, signed_at, value}` over the canonical JSON of the statement (context `agentreel-org-release-v1`). The producer lives on agentreel/web (follow-up issue); until it ships, no release statements can be issued and the lockdown exit is a verified observe/personal policy fetch.
+
 ## Install
 
 **Run these from a normal terminal, not from inside a Claude Code or Cursor agent session.** AgentReel's self-protection guard rules (shipping in a separate change) block agents from writing hook files, the policy cache, `/etc/claude-code/managed-settings.json` and `/etc/cursor/hooks.json`. The installer is your own CLI run by you, not a hook, so the guard does not get in its way. On a real run (not `--dry-run`) the installer also refuses when it can tell an agent is driving it, with three checks that run in this order:
