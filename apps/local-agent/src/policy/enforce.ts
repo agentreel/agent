@@ -515,6 +515,7 @@ function buildEvalInput(req: PreExecRequest): PolicyEvalInput {
     repo: req.repo,
     branch: req.branch,
     member: req.member,
+    cwd: req.cwd,
   };
   const referencedSql = readSqlFileReferences(req.command, req.cwd);
   if (referencedSql !== undefined) evalInput.referencedSqlContent = referencedSql;

@@ -32,6 +32,24 @@ const DOTTED_RULES: readonly RegExp[] = [
 ];
 
 /**
+ * Bare credential file names (issue #53): names with no dot and no
+ * directory that only become secret paths when resolved against a cwd
+ * inside a credential directory (`cat id_rsa` with cwd ~/.ssh,
+ * `cat credentials` with cwd ~/.aws). Shape gate only: the call site
+ * resolves the name against its cwd and re-checks the resolved text with
+ * isSecretFilePath. Deliberately narrow, because it runs on every dotless
+ * shell word: a word like `notes` or `backup` must not pay a resolve.
+ * The names mirror the ones DOTTED_RULES lists under .ssh/ and .aws/.
+ */
+const BARE_SECRET_NAME = /^(id_[^/\\]+|identity|config|authorized_keys|credentials)$/i;
+
+/** True when `raw` is a bare credential file name (shape only, no cwd). */
+export function isBareSecretName(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  return BARE_SECRET_NAME.test(raw);
+}
+
+/**
  * Production credential files by name (prod-db-secret.json, prod_token).
  * Only applied to known file paths: as a shell word it would match
  * branch names and variable names.

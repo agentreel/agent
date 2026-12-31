@@ -49,6 +49,8 @@ export interface PolicyEvalInput {
   repo?: string;
   branch?: string;
   member?: string;
+  /** Working directory of the tool call; base for relative paths (issue #53). */
+  cwd?: string;
   /** Contents of SQL script files the command runs (psql -f, mysql <). */
   referencedSqlContent?: string;
 }
@@ -377,6 +379,7 @@ function buildBuiltinMatchContext(input: PolicyEvalInput): MatchContext {
 
   return {
     command: input.command,
+    cwd: input.cwd,
     payload: Object.keys(payload).length > 0 ? payload : undefined,
     type: "tool_use_pre",
   };

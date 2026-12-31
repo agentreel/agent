@@ -275,6 +275,13 @@ Rule version: 1
 - `cat ~/.ssh/id_rsa > /tmp/keys.txt`
 - `type %USERPROFILE%\.aws\credentials > C:\temp\creds.txt`
 
+Bare names with no dot (`cat id_rsa`, `cat credentials`) are caught only
+when the command's working directory resolves the name into a credential
+directory, e.g. cwd `~/.ssh` with `cat id_rsa`. The evaluator resolves the
+word against the cwd as text only (no filesystem access) and matches the
+resolved path; the same word outside a credential directory, such as in a
+project directory, is left alone (issue #53).
+
 ---
 
 ### SECRET003: Secret exfiltration via network tools
