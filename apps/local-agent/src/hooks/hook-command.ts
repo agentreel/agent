@@ -9,9 +9,13 @@
  *
  *   POSIX / Claude on Windows (shell: "bash"):
  *     env -u NODE_OPTIONS -u npm_config_node_options <prefix> <sub> <event>
- *     When <prefix> is npx or bunx, also pass --node-options= so npm/bun
- *     cannot inject NODE_OPTIONS from ~/.npmrc or npm_config_node_options
- *     after the env -u.
+ *     When <prefix> starts with npx, bunx, npm exec or pnpm dlx, also pass
+ *     --node-options= so npm/pnpm/bun cannot inject NODE_OPTIONS from
+ *     ~/.npmrc or npm_config_node_options after the env -u. yarn dlx is
+ *     deliberately not scrubbed: yarn berry rejects --node-options (exit 1,
+ *     clipanion "Invalid option name") and never reads a node-options config
+ *     from .npmrc, so there is nothing to neutralize and the flag would only
+ *     break the command. See docs/threat-model.md.
  *
  *   Cursor on Windows (Cursor runs hook commands through PowerShell; it
  *   has no shell field):
@@ -66,9 +70,14 @@ export function hookHostForSubcommand(subcommand: string): HookHost {
   return subcommand === "cursor-hook" ? "cursor" : "claude";
 }
 
-/** End index of the first prefix token in the original string, including quotes. */
+/** End index of the first token in the original string, including quotes. */
 export function firstTokenEnd(input: string): number {
-  let i = 0;
+  return tokenEnd(input, 0);
+}
+
+/** End index of the token at or after `from` in the original string. */
+function tokenEnd(input: string, from: number): number {
+  let i = from;
   while (i < input.length && /\s/.test(input[i]!)) i++;
   let inSingle = false;
   let inDouble = false;
@@ -100,14 +109,39 @@ export function firstTokenEnd(input: string): number {
   return i;
 }
 
-/** Insert `--node-options=` after the first token, keeping that token's quoting. */
+/** End index of the second token in the original string, including quotes. */
+function secondTokenEnd(input: string): number {
+  return tokenEnd(input, firstTokenEnd(input));
+}
+
+/**
+ * How many leading tokens form the launcher prefix of a package that takes
+ * `--node-options=`: 1 for `npx` / `bunx`, 2 for `npm exec` / `pnpm dlx`,
+ * 0 for anything else. `yarn dlx` is deliberately absent: yarn berry
+ * rejects --node-options (clipanion "Invalid option name", exit 1) and does
+ * not read a node-options config from .npmrc at all, so the flag would
+ * break the command without neutralizing anything.
+ */
+function launcherPrefixTokens(tokens: string[]): number {
+  if (tokens.length === 0) return 0;
+  const base = basename(tokens[0]!);
+  if (/^(npx|bunx)(\.cmd|\.exe)?$/i.test(base)) return 1;
+  if (tokens.length >= 2) {
+    const sub = tokens[1]!.toLowerCase();
+    if (/^npm(\.cmd|\.exe)?$/i.test(base) && sub === "exec") return 2;
+    if (/^pnpm(\.cmd|\.exe)?$/i.test(base) && sub === "dlx") return 2;
+  }
+  return 0;
+}
+
+/** Insert `--node-options=` after the launcher prefix, keeping its quoting. */
 export function applyNpxNodeOptionsFlag(prefix: string): string {
   const tokens = tokenize(prefix);
   if (tokens.length === 0) return prefix;
   if (tokens.some((t) => t === "--node-options=" || t.startsWith("--node-options="))) return prefix;
-  const base = basename(tokens[0]!);
-  if (!/^(npx|bunx)(\.cmd|\.exe)?$/i.test(base)) return prefix;
-  const end = firstTokenEnd(prefix);
+  const n = launcherPrefixTokens(tokens);
+  if (n === 0) return prefix;
+  const end = n === 1 ? firstTokenEnd(prefix) : secondTokenEnd(prefix);
   return `${prefix.slice(0, end)} --node-options=${prefix.slice(end)}`;
 }
 
@@ -286,9 +320,12 @@ function commandTokens(command: string): string[] {
 }
 
 function isNpxPrefixCommand(command: string): boolean {
-  const tokens = commandTokens(command);
-  const base = tokens[0] ? basename(tokens[0]) : "";
-  return /^(npx|bunx)(\.cmd|\.exe)?$/i.test(base);
+  // A command whose prefix is a launcher that takes --node-options= must
+  // carry the flag to count as scrubbed (see launcherPrefixTokens). yarn
+  // dlx is not a launcher here: the flag is rejected by yarn berry and
+  // yarn does not read node-options from .npmrc, so a yarn dlx hook
+  // command with the env wrapper is already as scrubbed as it can be.
+  return launcherPrefixTokens(commandTokens(command)) > 0;
 }
 
 function hasNodeOptionsFlag(command: string): boolean {

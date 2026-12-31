@@ -110,6 +110,64 @@ describe("buildHookCommand", () => {
     expect(isScrubbedHookCommand(posixScrub + "npx -y @agentreel/agent hook Stop")).toBe(false);
   });
 
+  it("adds --node-options= for npm exec and pnpm dlx prefixes", () => {
+    expect(applyNpxNodeOptionsFlag("npm exec -y @agentreel/agent")).toBe(
+      "npm exec --node-options= -y @agentreel/agent",
+    );
+    expect(applyNpxNodeOptionsFlag("pnpm dlx @agentreel/agent")).toBe(
+      "pnpm dlx --node-options= @agentreel/agent",
+    );
+    expect(applyNpxNodeOptionsFlag("npm.cmd exec -y @agentreel/agent")).toBe(
+      "npm.cmd exec --node-options= -y @agentreel/agent",
+    );
+    expect(buildHookCommand("npm exec -y @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "npm exec --node-options= -y @agentreel/agent hook Stop",
+    );
+    expect(buildHookCommand("pnpm dlx @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "pnpm dlx --node-options= @agentreel/agent hook Stop",
+    );
+    // Without the flag these prefixes are not scrubbed, so doctor flags
+    // them for migration.
+    expect(isScrubbedHookCommand(posixScrub + "npm exec -y @agentreel/agent hook Stop")).toBe(false);
+    expect(isScrubbedHookCommand(posixScrub + "pnpm dlx @agentreel/agent hook Stop")).toBe(false);
+    expect(
+      isScrubbedHookCommand(posixScrub + "npm exec --node-options= -y @agentreel/agent hook Stop"),
+    ).toBe(true);
+    expect(
+      isScrubbedHookCommand(posixScrub + "pnpm dlx --node-options= @agentreel/agent hook Stop"),
+    ).toBe(true);
+  });
+
+  it("does not insert --node-options= for yarn dlx: yarn berry rejects the flag", () => {
+    // Verified against yarn 4.9.2: `yarn dlx --node-options= ...` exits 1
+    // (clipanion: "Invalid option name"), and the yarn bundle never reads a
+    // node-options config from .npmrc, so the flag would only break the
+    // command. See docs/threat-model.md.
+    expect(applyNpxNodeOptionsFlag("yarn dlx @agentreel/agent")).toBe("yarn dlx @agentreel/agent");
+    expect(buildHookCommand("yarn dlx @agentreel/agent", "hook", "Stop", "linux")).toBe(
+      posixScrub + "yarn dlx @agentreel/agent hook Stop",
+    );
+    expect(isScrubbedHookCommand(posixScrub + "yarn dlx @agentreel/agent hook Stop")).toBe(true);
+  });
+
+  it("keeps quoting when inserting --node-options= into a quoted two-token launcher", () => {
+    expect(
+      applyNpxNodeOptionsFlag('"C:\\Program Files\\nodejs\\npm.cmd" exec -y @agentreel/agent'),
+    ).toBe('"C:\\Program Files\\nodejs\\npm.cmd" exec --node-options= -y @agentreel/agent');
+    expect(applyNpxNodeOptionsFlag("'/tmp/np dir/pnpm' dlx @agentreel/agent")).toBe(
+      "'/tmp/np dir/pnpm' dlx --node-options= @agentreel/agent",
+    );
+  });
+
+  it("Cursor on Windows keeps npm exec and pnpm dlx prefixes and their flag", () => {
+    const npmCmd = buildHookCommand("npm exec -y @agentreel/agent", "cursor-hook", "beforeShellExecution", "win32");
+    expect(npmCmd).toContain("'npm' 'exec' '--node-options=' '-y' '@agentreel/agent'");
+    expect(isScrubbedHookCommand(npmCmd)).toBe(true);
+    const pnpmCmd = buildHookCommand("pnpm dlx @agentreel/agent", "cursor-hook", "beforeShellExecution", "win32");
+    expect(pnpmCmd).toContain("'pnpm' 'dlx' '--node-options=' '@agentreel/agent'");
+    expect(isScrubbedHookCommand(pnpmCmd)).toBe(true);
+  });
+
   it("keeps quoting when inserting --node-options= into an npx prefix with spaces", () => {
     expect(applyNpxNodeOptionsFlag('"C:\\Program Files\\nodejs\\npx.cmd" -y @agentreel/agent')).toBe(
       '"C:\\Program Files\\nodejs\\npx.cmd" --node-options= -y @agentreel/agent',
