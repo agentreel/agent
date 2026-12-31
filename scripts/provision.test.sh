@@ -10,7 +10,9 @@
 #   - fake `npm`    (logs every call; `root -g` -> $STUB_NPM_ROOT;
 #                    `install -g [--prefix DIR] SPEC` materializes a fake
 #                    package tree under the stub root / DIR; FAKE_BUNDLE_FAIL
-#                    simulates a bundle-install failure)
+#                    simulates a bundle-install failure; FAKE_NPM_EXTRA_MODE
+#                    drops an extra file with the given mode into the --prefix
+#                    tree, simulating a write that lands during install (S3a))
 #   - `fake-agentreel` (simulates the CLI: --version, managed install (writes
 #                    fake policy files under the staging root ONLY, sandbox-
 #                    guarded), doctor (FAKE_DOCTOR_FAIL), link — reads the key
@@ -34,6 +36,11 @@
 #     trusted and priv() always uses `sudo -n` (P1-8)
 #   - bundle trees are mode-checked; a tampered/drifted bundle is reinstalled
 #     or refused (P1-2)
+#   - sandbox-audit edge cases: an untrusted sudo chain is warned about and
+#     never invoked — even with --allow-writable-hook (S5d); a group-writable
+#     file created DURING bundle install is refused loudly with remediation
+#     (S3a/D2); a fresh non-root install reports the installed version in its
+#     summary, never "unknown" (S11b)
 #   - dry-run makes exactly one npm call (`root -g`) and never links (P2-1)
 #   - SCRIPT_VERSION stays aligned with apps/local-agent/package.json
 #
@@ -185,6 +192,14 @@ case "$cmd" in
     mkdir -p "$pkgdir/dist"
     printf '#!/usr/bin/env node\n// fake agentreel bundle (%s)\n' "$spec" > "$pkgdir/dist/cli.js"
     chmod 0755 "$pkgdir/dist/cli.js"
+    # S3a knob: FAKE_NPM_EXTRA_MODE drops an extra file with the given mode
+    # into the --prefix install tree, simulating something writing into the
+    # bundle prefix during install (the chown -R 0:0 that follows fixes
+    # ownership, NOT modes — the post-chown scan must catch it).
+    if [[ -n "$prefix" && -n "${FAKE_NPM_EXTRA_MODE:-}" ]]; then
+      echo "tampered" > "$pkgdir/dist/evil.js"
+      chmod "$FAKE_NPM_EXTRA_MODE" "$pkgdir/dist/evil.js"
+    fi
     echo "added 1 package (fake)"
     ;;
   *)
@@ -523,6 +538,27 @@ expect_exit "$T" 0
 expect_contains "$LAST_OUT" "accepting node in a group/world-writable chain"
 expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
 
+# S5d: the same writable-chain refusal covers the SUDO leg — an untrusted sudo
+# is warned about and NEVER invoked (not even the `sudo -n true` probe), and
+# --allow-writable-hook does not make an untrusted sudo trusted: the run
+# proceeds through the user-writable-hook path, still without sudo.
+T="$TMPROOT/writable-sudo-chain"; make_stubs "$T" 1
+chmod 0777 "$T/stubs"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "not trusting it"
+expect_contains "$LAST_OUT" "group/world-writable"
+expect_log_lacks "$T" "$LAST_LOG" "sudo "
+T="$TMPROOT/writable-sudo-chain-accepted"; make_stubs "$T" 1
+chmod 0777 "$T/stubs"
+EXTRA_ENV=()
+run_provision "$T" --version 0.2.10 --root "$T/stage" --allow-writable-hook
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "not trusting it"
+expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
+expect_log_lacks "$T" "$LAST_LOG" "sudo "
+
 # =============================================================================
 printf '── fallback-dirs-only node/npm ──\n'
 # node/npm missing from PATH, present only via AGENTREEL_NODE_FALLBACK_DIRS.
@@ -628,6 +664,19 @@ expect_exit "$T" 1
 expect_contains "$LAST_OUT" "group/world-writable"
 expect_log_has "$T" "$LAST_LOG" "npm install -g --prefix"
 expect_log_has "$T" "$LAST_LOG" "chown -R 0:0"
+
+# S3a: a group-writable file created DURING install (fake npm drops evil.js
+# with FAKE_NPM_EXTRA_MODE before the chown -R 0:0, which fixes ownership but
+# not modes) must trip the post-chown scan on the FRESH-install path — loud
+# refusal naming the file, exit 1, plus the D2 remediation hint (re-running
+# alone will not fix it).
+T="$TMPROOT/fresh-tampered-modes"; make_stubs "$T" 1
+EXTRA_ENV=("FAKE_NPM_EXTRA_MODE=0664")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 1
+expect_contains "$LAST_OUT" "Refusing: group/world-writable file(s)"
+expect_contains "$LAST_OUT" "evil.js"
+expect_contains "$LAST_OUT" "rm -rf"
 
 # =============================================================================
 printf '── org key masking (P0-2) ──\n'
@@ -744,6 +793,18 @@ expect_exit "$T" 0
 expect_log_has "$T" "$LAST_LOG" "managed install --yes --allow-user-writable-hook"
 expect_contains "$LAST_OUT" "NOT RECOMMENDED"
 expect_contains "$LAST_OUT" "allow-user-writable-hook"
+
+# =============================================================================
+printf '── fresh non-root install summary version (S11b) ──\n'
+# A fresh non-root install has no pre-existing CLI and no root-owned bundle:
+# the summary must re-read the version from the CLI actually installed (the
+# npm global CLI), not the pre-install snapshot — "version: unknown" after a
+# successful install would break the summary's honesty contract.
+T="$TMPROOT/nonroot-fresh-version"; make_stubs "$T" 0; EXTRA_ENV=()
+run_provision "$T" --version 0.2.10
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "version:         0.2.10"
+expect_not_contains "$LAST_OUT" "version:         unknown"
 
 # =============================================================================
 printf '── agent-session marker warning ──\n'
