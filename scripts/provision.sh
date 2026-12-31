@@ -21,10 +21,13 @@
 #                          pin — `latest`/dist-tags are allowed only with
 #                          --dry-run (npm resolves them at install time, and
 #                          this script runs as root). Also --version=<v>.
-#   --root <dir>           Stage every system write under <dir> instead of /:
-#                          the root-owned bundle lands under <dir> and
-#                          `managed install` gets the CLI's own --root staging
-#                          flag (writes <dir>/etc/... instead of /etc/...).
+#   --root <dir>           Stage the root-owned bundle and the managed-policy
+#                          writes under <dir> instead of /: the bundle lands
+#                          under <dir> and `managed install` gets the CLI's own
+#                          --root staging flag (writes <dir>/etc/... instead of
+#                          /etc/...). NOT staged: the step-1 global npm install
+#                          — it uses npm's own global prefix, so even a --root
+#                          image build writes the CLI into the real npm prefix.
 #                          For image builds and sandbox tests. Absolute path.
 #   --allow-writable-hook  Accept a hook binary in a user-writable location:
 #                          (a) when root/sudo is NOT available, still run
@@ -39,9 +42,11 @@
 #
 # ENVIRONMENT
 #   AGENTREEL_VERSION            Exact version for real runs (required);
-#                                `latest`/dist-tags only with --dry-run.
+#                                `latest`/dist-tags only with --dry-run. The
+#                                --version flag overrides this variable.
 #   AGENTREEL_API_KEY            Optional org link key (starts with ar_live_).
-#                                Captured into a shell-local variable and
+#                                An empty value is treated as unset (no link
+#                                attempt). Captured into a shell-local variable and
 #                                UNSET from the environment immediately, so
 #                                npm/node children never inherit it. It is
 #                                NEVER passed as a command argument (argv is
@@ -188,10 +193,13 @@ Options:
   --dry-run               Print every action; change nothing.
   --version <v>           Exact version to install (e.g. 0.2.10). A real run
                           requires an exact pin; `latest`/dist-tags are
-                          allowed only with --dry-run (env AGENTREEL_VERSION).
-  --root <dir>            Stage system writes under <dir> (absolute path);
-                          for image builds and tests. Passes --root to
-                          `agentreel managed install`.
+                          allowed only with --dry-run. Overrides env
+                          AGENTREEL_VERSION.
+  --root <dir>            Stage the root-owned bundle and the managed-policy
+                          writes under <dir> (absolute path); the step-1 global
+                          npm install still uses npm's own prefix. For image
+                          builds and tests. Passes --root to `agentreel
+                          managed install`.
   --allow-writable-hook   Accept a user-writable hook binary: install without
                           root from the user-writable npm binary anyway AND
                           skip the node/npm/sudo trust-anchor check.
@@ -200,11 +208,14 @@ Options:
 
 Environment:
   AGENTREEL_VERSION       Exact version for real runs (required); `latest`
-                          only with --dry-run.
-  AGENTREEL_API_KEY       Org link key (ar_live_...). Never echoed and never
-                          in argv — passed to `agentreel link` on stdin and
-                          unset from the environment immediately. Links the
-                          account running the script (root under MDM).
+                          only with --dry-run. The --version flag overrides
+                          this variable.
+  AGENTREEL_API_KEY       Org link key (ar_live_...). An empty value is
+                          treated as unset (no link attempt). Never echoed
+                          and never in argv — passed to `agentreel link` on
+                          stdin and unset from the environment immediately.
+                          Links the account running the script (root under
+                          MDM).
   AGENTREEL_NODE_FALLBACK_DIRS
                           Dirs searched for node/npm when not on PATH
                           (default: /usr/local/bin:/opt/homebrew/bin).
@@ -661,6 +672,7 @@ if [[ "$ELEVATED" == 1 ]]; then
           [[ -n "$bad_line" ]] && err "  $bad_line"
         done <<< "$BUNDLE_BAD"
         err "The bundle hooks execute from must not be writable by other users."
+        err "Re-running alone will not fix this (npm never removes files it did not install): remove the offending file(s) above, or the whole prefix (e.g. \`sudo rm -rf $BUNDLE_PREFIX\`), then re-run."
         exit 1
       fi
     fi
@@ -780,10 +792,16 @@ fi
 # --- summary -------------------------------------------------------------------
 info ""
 info "── AgentReel provisioning summary ─────────────────────────────"
+# S11b: report the version of the CLI actually in use — re-read at the end,
+# not the pre-install snapshot. INSTALLED_VER was captured before any install
+# (and the skip-path message above correctly uses it), so a fresh non-root
+# install (no bundle; the npm global CLI is what got installed) would
+# otherwise print "version: unknown" after a successful run.
+SEL_CLI="$(pick_cli)"
 FINAL_VER="${INSTALLED_VER:-}"
-FINAL_CLI="$BUNDLE_CLI"
-if [[ "$DRY_RUN" == 0 && -f "$FINAL_CLI" ]]; then
-  FINAL_VER="$("$NODE_BIN" "$FINAL_CLI" --version 2>/dev/null || true)"
+if [[ "$DRY_RUN" == 0 && -n "$SEL_CLI" && -f "$SEL_CLI" ]]; then
+  SEL_VER="$("$NODE_BIN" "$SEL_CLI" --version 2>/dev/null || true)"
+  if [[ -n "$SEL_VER" ]]; then FINAL_VER="$SEL_VER"; fi
 fi
 if [[ -z "$FINAL_VER" ]]; then FINAL_VER="unknown"; fi
 dim "version:         $FINAL_VER (spec: $PKG_SPEC)"

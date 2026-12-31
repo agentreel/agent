@@ -71,16 +71,19 @@ Get an API key at [agentreel.dev/dashboard/settings](https://agentreel.dev/dashb
 5. optionally seeds an org key (`AGENTREEL_API_KEY` — handed to the CLI over stdin, never in argv, never echoed; all output is masked), runs `agentreel doctor`, and prints a summary with the next step.
 
 ```bash
-# preview everything, change nothing (`latest` is only allowed in a dry run)
-curl -fsSL https://raw.githubusercontent.com/agentreel/agent/v0.2.11/scripts/provision.sh -o provision.sh
+# Fetch the script for review. No release tag ships it yet, so this points at
+# the main branch; production MDM policies must instead fetch from an immutable
+# release tag (the first such tag is upcoming) and verify its checksum, per the
+# script header.
+curl -fsSL https://raw.githubusercontent.com/agentreel/agent/main/scripts/provision.sh -o provision.sh
 bash provision.sh --dry-run
 
 # real run (as root, e.g. from MDM): pin the exact npm version — a real run
-# refuses `latest` (exit 2). Keep the tag in the URL and --version identical.
-bash provision.sh --version 0.2.11
+# refuses `latest` (exit 2). Keep the fetched release tag and --version identical.
+bash provision.sh --version 0.2.10
 ```
 
-Flags: `--dry-run`, `--version <v>` (env `AGENTREEL_VERSION`; defaults to `latest`, but a real run must pin an exact `x.y.z` — `latest` exits 2 so MDM never installs an unpinned build), `--root <dir>` (stage every system write under a directory — image builds and tests; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY`, `AGENTREEL_NODE_FALLBACK_DIRS`.
+Flags: `--dry-run`, `--version <v>` (overrides env `AGENTREEL_VERSION`; defaults to `latest`, but a real run must pin an exact `x.y.z` — `latest` exits 2 so MDM never installs an unpinned build), `--root <dir>` (stage the root-owned bundle and the managed-policy writes under a directory — image builds and tests; the step-1 global npm install is NOT staged, it uses npm's own prefix; passes `--root` to `managed install`), `--allow-writable-hook` (install without root from a user-writable binary — not recommended), `--help`. Environment: `AGENTREEL_VERSION`, `AGENTREEL_API_KEY` (an empty value is treated as unset — no link attempt), `AGENTREEL_NODE_FALLBACK_DIRS`.
 
 Notes:
 
