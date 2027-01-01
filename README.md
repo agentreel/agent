@@ -143,7 +143,7 @@ npx @agentreel/agent@latest init   # back to stable
 npx @agentreel/agent@beta init     # back to beta
 ```
 
-Channels start on the 0.3.0 line. Releases are cut from git tags on `main`; see [docs/releasing.md](docs/releasing.md).
+Channels start on the 0.3.0 line. Releases are cut from git tags on `main`; see [docs/releasing.md](docs/releasing.md). Alpha and beta releases can also be cut in one run: dispatch the `publish` workflow (Actions → publish → **Run workflow**) with a `channel` (`beta`, `alpha` or `latest`) and a `bump` level (`patch`, `minor` or `major`) — CI bumps the version, moves the CHANGELOG `Unreleased` items into the new version, writes the release notes, tags `main` and publishes, and the actual `npm publish` still waits for approval on the protected `npm-publish` environment. The first beta on the 0.3.0 line: channel `beta`, bump `minor` → `0.3.0-beta.1`.
 
 ## Roadmap
 
