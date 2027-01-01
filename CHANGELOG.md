@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-beta.1] - 2027-01-01
+
 ### Added
 
 - Server-recorded org release support, agent half (#73): `agentreel logout --release-statement <file>` and `agentreel managed install --release-statement <file>` accept a signed "org release" statement — the org's Ed25519 proof (same pinned policy keys, domain-separated context `agentreel-org-release-v1`) that it released this machine or key. A verified statement clears the marker copy the command owns: `logout` clears the user-writable copy (and warns if the root-owned copy still records enforcement), `managed install` removes the root-owned copy and skips re-staging it that run. An unverified statement refuses the whole command and changes nothing; a statement naming another org is refused. This is the safe escape hatch the #72 lockdown needs: without a server-recorded release, a user who genuinely leaves an enforcing org keeps the lockdown until a verified observe/personal policy is fetched. The web producer (endpoint, audit entry, statement signing) is a follow-up issue on agentreel/web; the exact statement shape and signing contract are pinned by `src/policy/release-statement.ts` and its tests.
@@ -297,7 +299,8 @@ Blocking for organization policies (enforce mode) is not yet turned on for Agent
 
 - Initial `@agentreel/agent` release: local SQLite buffer, Claude Code hooks, Cursor history watcher, secret scrubbing, push and status commands, and MIT-licensed npm package.
 
-[Unreleased]: https://github.com/agentreel/agent/compare/v0.2.10...HEAD
+[Unreleased]: https://github.com/agentreel/agent/compare/v0.3.0-beta.1...HEAD
+[0.3.0-beta.1]: https://github.com/agentreel/agent/compare/v0.2.10...v0.3.0-beta.1
 [0.2.10]: https://github.com/agentreel/agent/compare/v0.2.9...v0.2.10
 [0.2.9]: https://github.com/agentreel/agent/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/agentreel/agent/compare/v0.2.7...v0.2.8
