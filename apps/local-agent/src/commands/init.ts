@@ -2,9 +2,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { sep } from "node:path";
 import pc from "picocolors";
-import { installClaudeCodeHooks, pinNodePrefix } from "../hooks/install.js";
-import { normalizeHookCommandOverride } from "../hooks/normalize-hook-command.js";
-import { tokenize } from "../hooks/hook-command.js";
+import { installClaudeCodeHooks } from "../hooks/install.js";
 import { installCursorHooks } from "../cursor/hooks-install.js";
 import { readConfig, writeConfig } from "../config.js";
 import { getDb } from "../db.js";
@@ -16,6 +14,7 @@ import { daemonLogPath } from "../paths.js";
 import { checkForUpdate, UPGRADE_COMMAND, type UpdateStatus } from "../update-check.js";
 import { PACKAGE_NAME, VERSION } from "../version.js";
 import { runningDaemonPid, startDaemonDetached, type StartDaemonResult } from "./daemon.js";
+import { chooseHookPrefix } from "./hook-prefix.js";
 
 interface ResolvedBinary {
   absolutePath: string;
@@ -32,26 +31,6 @@ function resolveAgentBinary(): ResolvedBinary {
   const real = realpathSync(here);
   const isEphemeral = real.includes(`${sep}_npx${sep}`) || real.includes("/_npx/");
   return { absolutePath: real, isEphemeral };
-}
-
-function chooseHookPrefix(bin: ResolvedBinary): { prefix: string; mode: "absolute" | "npx" } {
-  if (process.env.AGENTREEL_HOOK_COMMAND) {
-    // Same slot as the default binary path, or as the ephemeral
-    // `npx -y @agentreel/agent` prefix. quotePath the value when it is a
-    // path; refuse unquoted metacharacters in a multi-token prefix.
-    const prefix = normalizeHookCommandOverride(
-      process.env.AGENTREEL_HOOK_COMMAND,
-      "AGENTREEL_HOOK_COMMAND",
-    );
-    const first = tokenize(prefix)[0] ?? "";
-    const base = first.replace(/\\/g, "/").split("/").pop() ?? "";
-    const mode = /^(npx|bunx)(\.cmd|\.exe)?$/i.test(base) ? "npx" : "absolute";
-    return { prefix, mode };
-  }
-  if (bin.isEphemeral) {
-    return { prefix: `npx -y ${PACKAGE_NAME}`, mode: "npx" };
-  }
-  return { prefix: pinNodePrefix(bin.absolutePath), mode: "absolute" };
 }
 
 export interface InitOptions {
@@ -126,7 +105,16 @@ export async function initCommand(opts: InitOptions = {}): Promise<void> {
   const preExecTimeoutS = computePreExecTimeoutS(loadedPolicy.policy);
 
   const binary = resolveAgentBinary();
-  const { prefix, mode } = chooseHookPrefix(binary);
+  // The prefix is written into every installed hook. An AGENTREEL_HOOK_COMMAND
+  // override is normalized (quoted/refused) first; an npx install pins the
+  // exact running version; everything else pins the Node runtime ahead of the
+  // resolved CLI path.
+  const { prefix, mode } = chooseHookPrefix({
+    hookCommandOverride: process.env.AGENTREEL_HOOK_COMMAND,
+    isEphemeral: binary.isEphemeral,
+    absolutePath: binary.absolutePath,
+    version: VERSION,
+  });
   const result =
     opts.claude === false
       ? null

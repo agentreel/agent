@@ -1,12 +1,30 @@
-# Publishes @agentreel/agent to npm with provenance.
-# Auth is npm trusted publishing (OIDC). There is no NODE_AUTH_TOKEN secret.
-# The trusted publisher on npmjs.com must point at agentreel/agent and this file (publish.yml).
-# After E5 it must also be bound to environment npm-publish.
+# Publishes @agentreel/agent to npm with provenance, on the dist-tag that
+# matches the git tag:
+#   vX.Y.Z          -> latest
+#   vX.Y.Z-alpha.N  -> alpha
+#   vX.Y.Z-beta.N   -> beta
+# Only tag pushes trigger this workflow (no workflow_dispatch). The tag must
+# point at the checked-out commit, the tagged commit must be an ancestor of
+# origin/main, the tag / apps/local-agent/package.json version / channel must
+# agree, and the version must be free on npm, or the build job fails before
+# anything is packed or published (scripts/assert-publish-channel.sh with the
+# rules in scripts/release-channel.mjs).
 #
-# Job split: build packs the tarball without id-token and exposes the
-# filename and sha256 as job outputs. The artifact holds the tarball only.
-# publish downloads that artifact, verifies it against the build outputs,
-# and runs npm publish --provenance --ignore-scripts.
+# Auth is npm trusted publishing (OIDC). There is no NODE_AUTH_TOKEN secret.
+# The trusted publisher on npmjs.com must point at agentreel/agent and this
+# file (publish.yml). Keep this filename.
+#
+# Job split: build runs the fail-closed ancestor guard and the channel guard,
+# packs the tarball without id-token, and exposes the filename, sha256 and
+# the guard's channel/version/tag as job outputs. The artifact holds the
+# tarball only. publish has NO checkout: it downloads that artifact, verifies
+# it against the build outputs, rechecks the channel against the tarball
+# version, and runs npm publish --tag <channel> --provenance --ignore-scripts.
+# github-release then creates the GitHub release (prerelease for alpha/beta).
+#
+# The publish job runs in the protected `npm-publish` GitHub Environment.
+# It must exist, with Navjot as a required reviewer, before any release tag
+# is pushed. GitHub creates a missing environment with no protection.
 name: publish
 
 on:
@@ -30,6 +48,9 @@ jobs:
     outputs:
       tarball: ${{ steps.pack.outputs.tarball }}
       sha256: ${{ steps.pack.outputs.sha256 }}
+      channel: ${{ steps.guard.outputs.channel }}
+      version: ${{ steps.guard.outputs.version }}
+      tag: ${{ steps.guard.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,24 +93,15 @@ jobs:
           node-version: 22.23.5
           package-manager-cache: false
 
-      - name: Check tag matches package version
-        working-directory: apps/local-agent
-        run: |
-          set -euo pipefail
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          echo "package.json version: ${PKG_VERSION}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            echo "Expected a tag ref, got GITHUB_REF_TYPE=${GITHUB_REF_TYPE:-empty}" >&2
-            exit 1
-          fi
-          if [ "${GITHUB_REF_NAME}" != "v${PKG_VERSION}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match package version v${PKG_VERSION}" >&2
-            exit 1
-          fi
-          if npm view "@agentreel/agent@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "@agentreel/agent@${PKG_VERSION} is already on npm" >&2
-            exit 1
-          fi
+      # Replaces the old "Check tag matches package version" step: the guard
+      # checks the tag format, tag-at-HEAD, tag == v<version>, channel
+      # agreement, the ancestor-of-main rule, the release files, and that the
+      # version is free on npm (a registry 404 only; a transport error fails
+      # the guard). It writes channel/version/tag to GITHUB_OUTPUT only after
+      # the full guard succeeds.
+      - name: Check tag, version, channel, main and npm
+        id: guard
+        run: bash scripts/assert-publish-channel.sh
 
       - name: Install
         run: pnpm install --frozen-lockfile
@@ -197,6 +209,8 @@ jobs:
         env:
           TARBALL: ${{ needs.build.outputs.tarball }}
           SHA: ${{ needs.build.outputs.sha256 }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
           if [[ ! "${TARBALL}" =~ ^agentreel-agent-[0-9A-Za-z.+-]+\.tgz$ ]]; then
@@ -217,7 +231,7 @@ jobs:
           echo "${SHA}  ${TARBALL}" | sha256sum -c -
           pkg_name="$(tar -xOf "${TARBALL}" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).name")"
           pkg_version="$(tar -xOf "${TARBALL}" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
-          echo "tarball name=${pkg_name} version=${pkg_version}"
+          echo "tarball name=${pkg_name} version=${pkg_version} channel=${CHANNEL:-empty}"
           if [ "${pkg_name}" != "@agentreel/agent" ]; then
             echo "Tarball package name ${pkg_name} is not @agentreel/agent" >&2
             exit 1
@@ -230,4 +244,61 @@ jobs:
             echo "Tarball version ${pkg_version} does not match tag ${GITHUB_REF_NAME}" >&2
             exit 1
           fi
-          npm publish "./${TARBALL}" --provenance --access public --ignore-scripts
+          # Recheck the guarded channel against the tarball that is about to
+          # be published, and against the version the guard validated.
+          case "${CHANNEL}" in
+            latest)
+              if [[ "${pkg_version}" == *-* ]]; then
+                echo "Refusing to publish prerelease ${pkg_version} to latest" >&2
+                exit 1
+              fi
+              ;;
+            alpha|beta)
+              if [[ "${pkg_version}" != *"-${CHANNEL}."* ]]; then
+                echo "Refusing to publish ${pkg_version} to ${CHANNEL}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unexpected channel '${CHANNEL:-empty}'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${pkg_version}" != "${EXPECTED_VERSION}" ]; then
+            echo "Tarball version ${pkg_version} does not match the guarded version ${EXPECTED_VERSION:-empty}" >&2
+            exit 1
+          fi
+          npm publish "./${TARBALL}" --tag "${CHANNEL}" --provenance --access public --ignore-scripts
+
+  github-release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create GitHub release (prerelease for alpha and beta)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES=".github/release-notes/v${VERSION}.md"
+          if [ "${CHANNEL}" = "latest" ]; then
+            FLAGS=(--latest)
+          else
+            FLAGS=(--prerelease --latest=false)
+          fi
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --notes-file "${NOTES}" \
+            "${FLAGS[@]}"

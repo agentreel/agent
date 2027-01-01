@@ -9,7 +9,8 @@
     "typecheck": "pnpm -r typecheck",
     "lint": "eslint .",
     "test": "pnpm -r --if-present test",
-    "test:provision": "bash scripts/provision.test.sh"
+    "test:provision": "bash scripts/provision.test.sh",
+    "release:check": "node scripts/release-check.mjs"
   },
   "engines": {
     "node": ">=20"
