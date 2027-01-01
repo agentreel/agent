@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync } from "node:fs";
 import type { AgentEvent } from "@agentreel/shared-types";
 import {
@@ -129,6 +129,8 @@ export interface PreExecDeps {
   postRetries?: number;
   /** Sticky enforcing-org state file; see enforcing-org-state.ts. */
   enforcingStatePath?: string | null;
+  /** Root-owned second copy of the sticky state (#72); see enforcing-org-state.ts. */
+  systemEnforcingStatePath?: string | null;
   /** In-hook policy refetch deadline (ms), clamped to POLICY_HOOK_REFETCH_DEADLINE_MS. */
   policyRefetchDeadlineMs?: number;
 }
@@ -240,7 +242,7 @@ export function formatFailClosedMessage(
  * fail closed on its own internal errors. Never throws.
  */
 export function enforcementExpected(
-  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath" | "enforcingStatePath" | "config"> = {},
+  deps: Pick<PreExecDeps, "cachePath" | "guardConfigPath" | "enforcingStatePath" | "systemEnforcingStatePath" | "config"> = {},
 ): { expected: boolean; policy: Policy | null } {
   try {
     const loaded = loadForPreExec(deps);
@@ -311,12 +313,30 @@ export function buildScrubbedApprovalSummary(req: PreExecRequest): string {
   return `${scrubbed.slice(0, MAX_APPROVAL_SUMMARY_CHARS - 3)}...`;
 }
 
+/**
+ * Mints the decision id for ONE policy decision (one hook invocation).
+ *
+ * The id must be unique per decision: the approval server dedupes on
+ * (requested_by, decision_id) so a POST retry with the same id replays the
+ * same approval request, and both the local event store and the server's
+ * policy_rule_hits table key on it. A deterministic id over
+ * (session, rule, tool, toolUseId, summary) therefore replays an earlier
+ * decision whenever a client reuses or omits its per-call id (Cursor falls
+ * back to generation_id, which is per agent turn), silently allowing or
+ * denying a later, different invocation without asking again (#70).
+ *
+ * So every caller passes a fresh per-invocation `requestNonce`; the id stays
+ * stable across POST retries of the SAME invocation because the caller
+ * computes it once and reuses it. Callers must not cache the result across
+ * invocations.
+ */
 export function computeDecisionId(params: {
   sessionId: string;
   ruleId: string;
   tool: PolicyTool;
   toolUseId?: string;
   summary: string;
+  requestNonce: string;
 }): string {
   const hash = createHash("sha256")
     .update(
@@ -326,6 +346,7 @@ export function computeDecisionId(params: {
         params.tool,
         params.toolUseId ?? "",
         params.summary,
+        params.requestNonce,
       ]),
     )
     .digest("hex");
@@ -442,6 +463,9 @@ function loadForPreExec(deps: PreExecDeps): LoadedPolicy {
     cachePath: deps.cachePath,
     guardConfigPath: deps.guardConfigPath,
     ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+    ...(deps.systemEnforcingStatePath !== undefined
+      ? { systemEnforcingStatePath: deps.systemEnforcingStatePath }
+      : {}),
     ...(deps.config
       ? {
           linked: typeof deps.config.apiKey === "string" && deps.config.apiKey.trim().length > 0,
@@ -463,7 +487,7 @@ function loadForPreExec(deps: PreExecDeps): LoadedPolicy {
  */
 export async function boundedPolicyRefetch(
   config: AgentConfig,
-  deps: Pick<PreExecDeps, "cachePath" | "enforcingStatePath" | "fetchImpl" | "policyRefetchDeadlineMs">,
+  deps: Pick<PreExecDeps, "cachePath" | "enforcingStatePath" | "systemEnforcingStatePath" | "fetchImpl" | "policyRefetchDeadlineMs">,
   log: (message: string) => void,
 ): Promise<boolean> {
   const requested = deps.policyRefetchDeadlineMs ?? POLICY_HOOK_REFETCH_DEADLINE_MS;
@@ -482,6 +506,9 @@ export async function boundedPolicyRefetch(
         config,
         ...(deps.cachePath ? { cachePath: deps.cachePath } : {}),
         ...(deps.enforcingStatePath !== undefined ? { enforcingStatePath: deps.enforcingStatePath } : {}),
+        ...(deps.systemEnforcingStatePath !== undefined
+          ? { systemEnforcingStatePath: deps.systemEnforcingStatePath }
+          : {}),
         timeoutMs: deadlineMs,
         ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
         log,
@@ -619,6 +646,7 @@ export async function enforcePreExec(
             tool: req.tool,
             toolUseId: req.toolUseId,
             summary: buildActionSummary(req),
+            requestNonce: randomUUID(),
           }),
           ts,
           session_id: req.sessionId,
@@ -717,12 +745,15 @@ export async function enforcePreExec(
         ? Array.from(new Set([...evalResult.rule_ids, ...evalResult.invalid_rule_ids]))
         : evalResult.rule_ids;
     const summary = buildActionSummary(req);
+    // One nonce per invocation: POST retries of this request reuse the id
+    // (idempotency), a later invocation mints a new one (no replay, #70).
     const decisionId = computeDecisionId({
       sessionId: req.sessionId,
       ruleId: primaryRuleId,
       tool: req.tool,
       toolUseId: req.toolUseId,
       summary,
+      requestNonce: randomUUID(),
     });
 
     const isStaleFailOpen =

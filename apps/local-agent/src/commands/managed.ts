@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,8 +11,16 @@ import {
   ManagedInstallError,
   planManagedInstall,
   resolveManagedPlatform,
+  syncEnforcingMarkerCopy,
   underRoot,
 } from "../managed/install.js";
+import { enforcingOrgStatePathForHome } from "../paths.js";
+import {
+  readEnforcingOrgState,
+  systemEnforcingOrgStatePath,
+} from "../policy/enforcing-org-state.js";
+import { verifyReleaseStatementFile } from "../policy/release-statement.js";
+import { trustedPolicyKeys } from "../policy/pinned-keys.js";
 import type { ManagedPlatform } from "../managed/pack.js";
 import { agentSessionMarker, findAgentAncestor, readProcessAncestry, type AncestorProcess } from "../managed/agent-guard.js";
 import {
@@ -36,6 +44,13 @@ export interface ManagedInstallCliOptions {
   /** commander maps --no-claude / --no-cursor to claude:false / cursor:false */
   claude?: boolean;
   cursor?: boolean;
+  /**
+   * Path to a server-recorded org release statement (#73). Verified before
+   * any write: a valid statement removes the root-owned copy of the
+   * enforcing marker and skips re-staging it this run; an invalid one
+   * refuses the whole run.
+   */
+  releaseStatementPath?: string;
 }
 
 export interface ManagedInstallDeps {
@@ -218,17 +233,55 @@ The path was set with --hook-command, so install continues. Point it at a root-o
 This is a dry run, so install was not refused. A real run needs --hook-command <root-owned path>, or --allow-user-writable-hook to accept the risk.`,
       );
     }
+    // The invoking user's home serves two things: removing AgentReel's
+    // entries from ~/.cursor/hooks.json, and the root-owned copy of the
+    // sticky enforcing-org state staged from it (#72).
+    const user = resolveInvokingUserHome(
+      { root, userHome: opts.userHome, platform },
+      env,
+      uid,
+      deps.lookupHome ?? systemLookupHome,
+    );
+    if (user.warning) warnings.push(user.warning);
     let cursorUserHooksPath: string | undefined;
-    if (opts.cursor !== false) {
-      const user = resolveInvokingUserHome(
-        { root, userHome: opts.userHome, platform },
-        env,
-        uid,
-        deps.lookupHome ?? systemLookupHome,
-      );
-      if (user.warning) warnings.push(user.warning);
-      if (user.home) cursorUserHooksPath = join(user.home, ".cursor", "hooks.json");
+    if (opts.cursor !== false && user.home) cursorUserHooksPath = join(user.home, ".cursor", "hooks.json");
+
+    // --release-statement (#73): a verified server-recorded release removes
+    // the root-owned copy of the enforcing marker. Verification is read-only
+    // and runs before anything is written: an invalid statement refuses the
+    // whole run. A verified release also skips re-staging the marker from
+    // the user's state this run, so the release is not undone immediately.
+    let releaseNote: string | null = null;
+    let releaseApplied = false;
+    if (opts.releaseStatementPath !== undefined) {
+      const target = systemEnforcingOrgStatePath(root, platform);
+      if (target === null) {
+        releaseNote = "release statement given, but this platform has no root-owned marker path; nothing to clear";
+      } else if (!existsSync(target)) {
+        releaseNote = `release statement given, but no root-owned marker at ${pc.dim(target)}; nothing to clear`;
+      } else {
+        const rootCopy = readEnforcingOrgState(target);
+        if (rootCopy === null) {
+          throw new ManagedInstallError(
+            `--release-statement cannot be verified: the root-owned marker at ${target} exists but cannot be read as enforcing state. Nothing was changed.`,
+          );
+        }
+        const outcome = verifyReleaseStatementFile(opts.releaseStatementPath, trustedPolicyKeys(), rootCopy);
+        if (!outcome.ok) {
+          throw new ManagedInstallError(
+            `--release-statement was not accepted (${outcome.reason}); the root-owned enforcing marker at ${target} stays. Nothing was changed.`,
+          );
+        }
+        releaseApplied = true;
+        if (!dryRun) unlinkSync(target);
+        releaseNote = `${dryRun ? "would remove" : "removed"} the root-owned enforcing marker at ${pc.dim(target)}`;
+        if (user.home && readEnforcingOrgState(enforcingOrgStatePathForHome(user.home))) {
+          releaseNote +=
+            "\n  The user-writable copy still records enforcement: the user must run `agentreel logout --release-statement <file>` to clear it, or this machine stays locked down.";
+        }
+      }
     }
+
     const plans = planManagedInstall({
       root,
       platform,
@@ -268,6 +321,48 @@ This is a dry run, so install was not refused. A real run needs --hook-command <
       if (r.path !== r.systemPath) log(pc.dim(`  written at ${r.path}`));
       if (r.backup) log(pc.dim(`  backup: ${r.backup}`));
       if (r.diff) log(r.diff.trimEnd());
+    }
+
+    if (releaseNote !== null) {
+      log("");
+      log(releaseApplied ? `${pc.green("Enforcing marker:")} ${releaseNote}` : pc.dim(`Enforcing marker: ${releaseNote}`));
+    }
+    // Root-owned second copy of the sticky enforcing-org state (#72), staged
+    // from the invoking user's state so deleting the user-writable copy does
+    // not by itself reopen the #67 fail-open state. The user-writable copy
+    // remains the runtime fallback; only an installer run can refresh or
+    // clear the root-owned copy. A verified server-recorded release (#73)
+    // removed the root copy this run and must not have it staged straight
+    // back from the user's state.
+    if (!releaseApplied) {
+      try {
+        const markerSync = syncEnforcingMarkerCopy({
+          root,
+          platform,
+          sourcePath: user.home ? enforcingOrgStatePathForHome(user.home) : null,
+          dryRun,
+        });
+        if (markerSync.action !== "skipped") {
+          log("");
+          log(
+            markerSync.action === "staged"
+              ? `${pc.green("Enforcing marker:")} staged root-owned copy at ${pc.dim(markerSync.targetPath)} (a normal user cannot remove it; the user-writable copy stays as fallback)`
+              : `${pc.dim(`Enforcing marker: would stage a root-owned copy at ${markerSync.targetPath}`)}`,
+          );
+        } else if (markerSync.reason === "no-source-state") {
+          log(pc.dim(`Enforcing marker: no sticky state at ${markerSync.sourcePath}; nothing staged`));
+        } else if (markerSync.reason === "no-invoking-user-home") {
+          log(pc.dim("Enforcing marker: invoking user's home unresolved; nothing staged"));
+        }
+      } catch (err) {
+        // The managed files are already applied; a marker write failure is
+        // reported, not fatal. It weakens the #72 hardening, nothing else.
+        log(
+          pc.yellow(
+            `Warning: the root-owned enforcing marker copy was not staged: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+      }
     }
 
     if (!dryRun && results.some((r) => r.action !== "unchanged")) {

@@ -5,6 +5,7 @@
  */
 import { createPrivateKey, createPublicKey, sign, type KeyObject } from "node:crypto";
 import { setPolicyKeysForTesting } from "../src/policy/pinned-keys.js";
+import { releaseSigningInput } from "../src/policy/release-statement.js";
 import { derivePolicyKeyId, policySigningInput } from "../src/policy/signature.js";
 import type { CachedPolicyFile, Policy } from "../src/policy/types.js";
 
@@ -84,4 +85,24 @@ export function signedCacheEntry(
     signed: signPolicyForTest(policy, opts),
     verified_at: fetchedAt,
   };
+}
+
+/**
+ * Signs a server-recorded org release statement (#73) the way the web
+ * producer will: every field except `signature.value`, over the
+ * `agentreel-org-release-v1` context, with the same Ed25519 test key.
+ */
+export function signReleaseForTest(
+  statement: object,
+  opts: { key?: TestSigningKey; signedAt?: string } = {},
+): Record<string, unknown> {
+  const key = opts.key ?? TEST_KEY_A;
+  const unsigned = {
+    ...statement,
+    signature: { alg: "Ed25519", key_id: key.keyId, signed_at: opts.signedAt ?? nextSignedAt() },
+  };
+  const value = sign(null, Buffer.from(releaseSigningInput(unsigned), "utf8"), key.privateKey).toString(
+    "base64url",
+  );
+  return { ...unsigned, signature: { ...unsigned.signature, value } };
 }

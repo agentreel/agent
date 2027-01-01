@@ -14,11 +14,13 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { createTwoFilesPatch } from "diff";
+import { systemEnforcingOrgStatePath } from "../policy/enforcing-org-state.js";
 import {
   MANAGED_PATHS,
   mergeClaudeManagedSettings,
@@ -193,5 +195,88 @@ function keepOwner(path: string, uid: number, gid: number): void {
   if (st.uid === uid && st.gid === gid) return;
   if (typeof process.getuid !== "function" || process.getuid() !== 0) return;
   chownSync(path, uid, gid);
+}
+
+export interface EnforcingMarkerSyncResult {
+  targetPath: string;
+  sourcePath: string | null;
+  action: "staged" | "would-stage" | "skipped";
+  /** Why nothing was staged, when action is "skipped". */
+  reason?: string;
+}
+
+/**
+ * Stages the root-owned second copy of the sticky enforcing-org state (#72)
+ * next to the managed policy files, where an installer run can write it and a
+ * normal user cannot remove it: deleting the user-writable
+ * ~/.local/state/agentreel/enforcing-org.json then does not by itself
+ * restore the #67 fail-open state, because the runtime also reads this copy.
+ *
+ * The source is the invoking user's sticky state, copied verbatim. It is not
+ * required to exist: when it does not, an existing target is left alone —
+ * clearing or refreshing the root-owned copy needs a privileged, verified
+ * release (agentreel/web #73-style server-recorded unlink), never a bare
+ * installer run. The copied content can only ever force the lockdown on
+ * (both copies mean "was enforcing" by existing), never lift it, so a
+ * garbage source fails closed rather than open.
+ *
+ * Never runs on a dry run's write path. Throws only when the target write
+ * itself fails; the caller downgrades that to a warning.
+ */
+export function syncEnforcingMarkerCopy(opts: {
+  root: string;
+  platform: ManagedPlatform;
+  sourcePath: string | null;
+  dryRun?: boolean;
+}): EnforcingMarkerSyncResult {
+  const targetPath = systemEnforcingOrgStatePath(opts.root, opts.platform);
+  if (targetPath === null) {
+    return { targetPath: "", sourcePath: opts.sourcePath, action: "skipped", reason: "unsupported-platform" };
+  }
+  if (opts.sourcePath === null) {
+    return { targetPath, sourcePath: null, action: "skipped", reason: "no-invoking-user-home" };
+  }
+  if (!existsSync(opts.sourcePath)) {
+    return { targetPath, sourcePath: opts.sourcePath, action: "skipped", reason: "no-source-state" };
+  }
+  if (opts.dryRun === true) {
+    return { targetPath, sourcePath: opts.sourcePath, action: "would-stage" };
+  }
+  const raw = readFileSync(opts.sourcePath);
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  // The directory is what makes the copy hard to remove: it must stay
+  // root-owned and not group/world-writable, even if something pre-created
+  // it sloppily.
+  try {
+    chmodSync(dir, 0o755);
+  } catch {
+    // Best effort on non-Unix filesystems.
+  }
+  const tmp = `${targetPath}.agentreel-tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  try {
+    // "wx" fails if anything, including a symlink, already sits at the temp path.
+    writeFileSync(tmp, raw, { mode: 0o644, flag: "wx" });
+    // World-readable so every user's agent can read it; the root-owned
+    // directory keeps it from being modified or removed.
+    chmodSync(tmp, 0o644);
+    renameSync(tmp, targetPath);
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      try {
+        chownSync(dir, 0, 0);
+        chownSync(targetPath, 0, 0);
+      } catch {
+        // Best effort.
+      }
+    }
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failures.
+    }
+    throw err;
+  }
+  return { targetPath, sourcePath: opts.sourcePath, action: "staged" };
 }
 

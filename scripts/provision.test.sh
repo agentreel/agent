@@ -767,6 +767,26 @@ expect_log_has "$T" "$LAST_LOG" "link (stdin)"
 expect_log_lacks "$T" "$LAST_LOG" "$FAKE_KEY"
 
 # =============================================================================
+printf '── enforcing marker re-seed after link (#72) ──\n'
+# The org seed's link step caches the org policy, which records the sticky
+# enforcing-org state when the org enforces. The script must then re-run the
+# managed install that already succeeded, so its root-owned second copy gets
+# staged from that state (deleting the user-writable copy then does not
+# reopen the fail-open state).
+T="$TMPROOT/marker-reseed"; make_stubs "$T" 1
+EXTRA_ENV=("AGENTREEL_API_KEY=$FAKE_KEY")
+run_provision "$T" --version 0.2.10 --root "$T/stage"
+expect_exit "$T" 0
+expect_contains "$LAST_OUT" "Re-running managed install to stage the root-owned enforcing marker"
+managed_calls="$(grep -c '^managed install --yes --hook-command' "$LAST_LOG" 2>/dev/null || true)"
+if [[ "$managed_calls" == "2" ]]; then
+  ok "managed install ran twice (initial install + marker re-seed after link)"
+else
+  bad "expected managed install to run twice, got $managed_calls (see $LAST_LOG)"
+fi
+expect_log_lacks "$T" "$LAST_LOG" "$FAKE_KEY"
+
+# =============================================================================
 printf '── xtrace cannot leak the key (P0-2) ──\n'
 # Even under `bash -x`, the key must never reach output: xtrace is disabled
 # before the key is read, and the run must still succeed.

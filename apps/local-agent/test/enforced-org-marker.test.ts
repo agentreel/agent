@@ -151,3 +151,61 @@ describe("enforced-org marker", () => {
     expect(doctor.formatDoctorReport(report)).toContain("lockdown");
   });
 });
+
+describe("doctor reports the authoritative enforcing-marker copy (#72)", () => {
+  const userStatePath = join(dir, "user-enforcing-org.json");
+  const systemStatePath = join(dir, "system-enforcing-org.json");
+  const baseOpts = { cachePath, guardConfigPath, config: { apiBaseUrl: "x", schemaVersion: 1 } as never };
+
+  function reportWith(paths: { enforcingStatePath?: string | null; systemEnforcingStatePath?: string | null }) {
+    return doctor.inspectDoctorState({ ...baseOpts, ...paths });
+  }
+
+  beforeEach(() => {
+    rmSync(userStatePath, { force: true });
+    rmSync(systemStatePath, { force: true });
+  });
+
+  it("reports none when neither copy exists", () => {
+    const report = reportWith({ enforcingStatePath: userStatePath, systemEnforcingStatePath: systemStatePath });
+    expect(report.enforcingState).toMatchObject({
+      userPath: userStatePath,
+      userExists: false,
+      systemPath: systemStatePath,
+      systemExists: false,
+      authoritative: "none",
+      userDeleted: false,
+    });
+    expect(doctor.formatDoctorReport(report)).not.toContain("enforcing marker");
+  });
+
+  it("reports the user-writable copy as authoritative when it exists", () => {
+    writeFileSync(userStatePath, "{}");
+    const report = reportWith({ enforcingStatePath: userStatePath, systemEnforcingStatePath: systemStatePath });
+    expect(report.enforcingState.authoritative).toBe("user");
+    expect(report.enforcingState.userDeleted).toBe(false);
+    expect(doctor.formatDoctorReport(report)).toContain("user-writable copy");
+  });
+
+  it("falls back to the root-owned copy and flags the user-deleted case", () => {
+    writeFileSync(systemStatePath, "{}");
+    const report = reportWith({ enforcingStatePath: userStatePath, systemEnforcingStatePath: systemStatePath });
+    expect(report.enforcingState).toMatchObject({
+      userExists: false,
+      systemExists: true,
+      authoritative: "system",
+      userDeleted: true,
+    });
+    const text = doctor.formatDoctorReport(report);
+    expect(text).toContain("still records org enforcement");
+    expect(text).toContain("removing the user copy did not undo it");
+  });
+
+  it("prefers the user-writable copy when both exist", () => {
+    writeFileSync(userStatePath, "{}");
+    writeFileSync(systemStatePath, "{}");
+    const report = reportWith({ enforcingStatePath: userStatePath, systemEnforcingStatePath: systemStatePath });
+    expect(report.enforcingState.authoritative).toBe("user");
+    expect(report.enforcingState.userDeleted).toBe(false);
+  });
+});

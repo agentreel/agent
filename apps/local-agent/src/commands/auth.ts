@@ -2,7 +2,13 @@ import { randomBytes } from "node:crypto";
 import pc from "picocolors";
 import { readConfig, writeConfig } from "../config.js";
 import { enforcingOrgStatePath, policyPath } from "../paths.js";
-import { readEnforcingOrgState } from "../policy/enforcing-org-state.js";
+import {
+  clearEnforcingOrgState,
+  readEnforcingOrgState,
+  resolveSystemEnforcingOrgStatePath,
+} from "../policy/enforcing-org-state.js";
+import { verifyReleaseStatementFile } from "../policy/release-statement.js";
+import { trustedPolicyKeys } from "../policy/pinned-keys.js";
 import {
   clearCachedPolicy,
   clearPolicyRejection,
@@ -15,19 +21,58 @@ import { postIngest } from "../upload/client.js";
 
 export interface LogoutOpts {
   cachePath?: string;
+  /**
+   * Path to a server-recorded org release statement (#73). When the sticky
+   * enforcing marker exists, the statement must verify (Ed25519 against the
+   * pinned org keys, org matching the marker) or the whole logout is refused
+   * and nothing changes. When it verifies, the user-writable marker is
+   * cleared; the root-owned copy (#72) needs a privileged
+   * `managed install --release-statement` run.
+   */
+  releaseStatementPath?: string;
 }
 
 export async function logoutCommand(opts: LogoutOpts = {}): Promise<void> {
   const cfg = readConfig();
+  const sticky = readEnforcingOrgState(enforcingOrgStatePath());
+  let released = false;
+  if (opts.releaseStatementPath !== undefined) {
+    if (sticky === null) {
+      console.log(pc.dim("  No enforcing marker recorded; nothing to release."));
+    } else {
+      const outcome = verifyReleaseStatementFile(opts.releaseStatementPath, trustedPolicyKeys(cfg), sticky);
+      if (!outcome.ok) {
+        console.error(
+          pc.red("✗") +
+            ` Release statement not accepted (${outcome.reason}); the enforcing marker stays and nothing was changed.`,
+        );
+        console.error(pc.dim("  Re-run without --release-statement to log out anyway."));
+        process.exit(1);
+      }
+      clearEnforcingOrgState(enforcingOrgStatePath());
+      released = true;
+      console.log(
+        pc.green("✓") +
+          ` Server-recorded release verified${outcome.statement.org_name ? ` (${outcome.statement.org_name})` : ""}; the enforcing marker was cleared.`,
+      );
+      if (readEnforcingOrgState(resolveSystemEnforcingOrgStatePath(policyPath()))) {
+        console.log(
+          pc.yellow("!") +
+            " A root-owned copy of the marker still records enforcement. A privileged user must run `agentreel managed install --release-statement <file>` to clear it; until then this machine stays locked down.",
+        );
+      }
+    }
+  }
   cfg.apiKey = undefined;
   cfg.workspaceId = undefined;
   writeConfig(cfg);
   clearCachedPolicy(opts.cachePath);
   console.log(pc.green("✓") + " Cleared local credentials.");
-  // The sticky enforcing-org state is kept on purpose: logging out must not
-  // switch an org's enforcement off. There is no server-recorded unlink yet,
-  // so only a verified non-enforcing policy (after linking again) clears it.
-  if (readEnforcingOrgState(enforcingOrgStatePath())) {
+  // Without a verified release, the sticky enforcing-org state is kept on
+  // purpose: logging out must not switch an org's enforcement off (#67/#73).
+  // Only a verified non-enforcing policy (after linking again) or a verified
+  // server-recorded release clears it.
+  if (sticky !== null && !released) {
     console.log(
       pc.yellow("!") +
         " This machine was linked to an org that enforces its policy, so high-risk actions stay blocked (lockdown) until `npx @agentreel/agent auth` fetches a policy that says otherwise.",
