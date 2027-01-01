@@ -27,8 +27,10 @@
 # The trusted publisher on npmjs.com must point at agentreel/agent and this
 # file (publish.yml). Keep this filename.
 #
-# Job split: prepare (dispatch only, contents: write) cuts the release commit
-# and tag. build runs the fail-closed ancestor guard and the channel guard,
+# Job split: prepare (contents: write) cuts the release commit and tag; only
+# its steps run on dispatch, the job itself starts on every event so the
+# needs chain below stays clean (see the note on prepare). build runs the
+# fail-closed ancestor guard and the channel guard,
 # packs the tarball without id-token, and exposes the filename, sha256 and
 # the guard's channel/version/tag as job outputs. The artifact holds the
 # tarball only. publish has NO checkout: it downloads that artifact, verifies
@@ -72,10 +74,14 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Dispatch only: cut the release commit and tag on main. Skipped on tag
-  # pushes, where the tag (and the release commit behind it) already exists.
+  # Cuts the release commit and tag on main, dispatch runs only. The steps
+  # are gated per step instead of the job carrying a job-level `if`: a
+  # job-level `if` would skip this job on tag pushes, and GitHub then skips
+  # the downstream jobs too even when build runs anyway via its own `if`
+  # override (reproduced and bisected: build succeeded, publish was silently
+  # skipped on every tag push). Starting the job on every event keeps its
+  # result 'success' on tag pushes, so the needs chain stays clean.
   prepare:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -86,6 +92,7 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
     steps:
       - name: Checkout
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -95,6 +102,7 @@ jobs:
           persist-credentials: true
 
       - name: Setup Node
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.23.5
@@ -105,6 +113,7 @@ jobs:
       # pushes the annotated tag. Fails closed on any mismatch; a push that
       # is not a fast-forward (main moved) fails the run instead of forcing.
       - name: Plan, apply, commit, tag and push the release
+        if: github.event_name == 'workflow_dispatch'
         id: plan
         env:
           RELEASE_CHANNEL: ${{ github.event.inputs.channel }}
@@ -112,11 +121,11 @@ jobs:
         run: node scripts/release-prepare.mjs
 
   build:
-    # On a tag push, prepare is skipped and this job runs as before; on a
+    # prepare starts on every event but only does work on dispatch runs, so
+    # on a tag push this job runs as before with a clean needs chain; on a
     # dispatch run it runs after prepare pushed the release tag. A failed
-    # prepare skips this job (and everything downstream).
+    # prepare still skips this job (and everything downstream).
     needs: prepare
-    if: ${{ !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
