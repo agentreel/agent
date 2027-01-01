@@ -171,7 +171,7 @@ umask 022
 PACKAGE="@agentreel/agent"
 # Tracks the CLI release version (apps/local-agent/package.json); the
 # provision test suite asserts they stay equal so release-time drift fails CI.
-SCRIPT_VERSION="0.2.10"
+SCRIPT_VERSION="0.3.0-beta.1"
 
 # --- defaults (env overridable) ----------------------------------------------
 AGENTREEL_VERSION="${AGENTREEL_VERSION:-latest}"
