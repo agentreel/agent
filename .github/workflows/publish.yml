@@ -1,18 +1,68 @@
-# Publishes @agentreel/agent to npm with provenance.
-# Auth is npm trusted publishing (OIDC). There is no NODE_AUTH_TOKEN secret.
-# The trusted publisher on npmjs.com must point at agentreel/agent and this file (publish.yml).
-# After E5 it must also be bound to environment npm-publish.
+# Publishes @agentreel/agent to npm with provenance, on the dist-tag that
+# matches the git tag:
+#   vX.Y.Z          -> latest
+#   vX.Y.Z-alpha.N  -> alpha
+#   vX.Y.Z-beta.N   -> beta
 #
-# Job split: build packs the tarball without id-token and exposes the
-# filename and sha256 as job outputs. The artifact holds the tarball only.
-# publish downloads that artifact, verifies it against the build outputs,
-# and runs npm publish --provenance --ignore-scripts.
+# Two triggers, one guarded pipeline:
+#
+# 1. A `v*` tag push. The tag must point at the checked-out commit, the
+#    tagged commit must be an ancestor of origin/main, the tag /
+#    apps/local-agent/package.json version / channel must agree, and the
+#    version must be free on npm, or the build job fails before anything is
+#    packed or published (scripts/assert-publish-channel.sh with the rules in
+#    scripts/release-channel.mjs).
+# 2. A workflow_dispatch from main with a `channel` (alpha|beta|latest) and a
+#    `bump` level (patch|minor|major). The prepare job plans the next version
+#    (scripts/release-plan.mjs), applies the version bump, the CHANGELOG move
+#    and the release notes file (scripts/release-prepare.mjs), runs
+#    pnpm release:check, commits to main and pushes the annotated release
+#    tag. The build job then checks that tag out and runs the same guard,
+#    build and publish steps as a tag push — the dispatch run establishes the
+#    tag, but every guard still re-verifies tag/version/channel/on-main/npm
+#    from git before anything is packed. Nothing publishes without the
+#    protected npm-publish approval either way.
+#
+# Auth is npm trusted publishing (OIDC). There is no NODE_AUTH_TOKEN secret.
+# The trusted publisher on npmjs.com must point at agentreel/agent and this
+# file (publish.yml). Keep this filename.
+#
+# Job split: prepare (dispatch only, contents: write) cuts the release commit
+# and tag. build runs the fail-closed ancestor guard and the channel guard,
+# packs the tarball without id-token, and exposes the filename, sha256 and
+# the guard's channel/version/tag as job outputs. The artifact holds the
+# tarball only. publish has NO checkout: it downloads that artifact, verifies
+# it against the build outputs, rechecks the channel against the tarball
+# version, and runs npm publish --tag <channel> --provenance --ignore-scripts.
+# github-release then creates the GitHub release (prerelease for alpha/beta).
+#
+# The publish job runs in the protected `npm-publish` GitHub Environment.
+# It must exist, with Navjot as a required reviewer, before any release tag
+# is pushed. GitHub creates a missing environment with no protection.
 name: publish
 
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "npm dist-tag to publish: alpha, beta or latest"
+        type: choice
+        required: true
+        options:
+          - beta
+          - alpha
+          - latest
+      bump:
+        description: "Version bump level from the current version; ignored when the current version is already a prerelease (its line is kept)"
+        type: choice
+        required: true
+        options:
+          - patch
+          - minor
+          - major
 
 permissions:
   contents: read
@@ -22,7 +72,51 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Dispatch only: cut the release commit and tag on main. Skipped on tag
+  # pushes, where the tag (and the release commit behind it) already exists.
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      channel: ${{ steps.plan.outputs.channel }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # This job pushes the release commit to main and the release tag;
+          # the build job below stays read-only. The token never leaves the
+          # runner's git credential helper.
+          persist-credentials: true
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+          package-manager-cache: false
+
+      # Plans the next version, applies the version bump + CHANGELOG move +
+      # release notes file, runs release-check, then commits to main and
+      # pushes the annotated tag. Fails closed on any mismatch; a push that
+      # is not a fast-forward (main moved) fails the run instead of forcing.
+      - name: Plan, apply, commit, tag and push the release
+        id: plan
+        env:
+          RELEASE_CHANNEL: ${{ github.event.inputs.channel }}
+          RELEASE_BUMP: ${{ github.event.inputs.bump }}
+        run: node scripts/release-prepare.mjs
+
   build:
+    # On a tag push, prepare is skipped and this job runs as before; on a
+    # dispatch run it runs after prepare pushed the release tag. A failed
+    # prepare skips this job (and everything downstream).
+    needs: prepare
+    if: ${{ !cancelled() && (needs.prepare.result == 'success' || needs.prepare.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -30,10 +124,16 @@ jobs:
     outputs:
       tarball: ${{ steps.pack.outputs.tarball }}
       sha256: ${{ steps.pack.outputs.sha256 }}
+      channel: ${{ steps.guard.outputs.channel }}
+      version: ${{ steps.guard.outputs.version }}
+      tag: ${{ steps.guard.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Tag pushes check out the pushed tag; dispatch runs check out the
+          # tag prepare just created and pushed.
+          ref: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || github.ref_name }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -72,24 +172,22 @@ jobs:
           node-version: 22.23.5
           package-manager-cache: false
 
-      - name: Check tag matches package version
-        working-directory: apps/local-agent
-        run: |
-          set -euo pipefail
-          PKG_VERSION="$(node -p "require('./package.json').version")"
-          echo "package.json version: ${PKG_VERSION}"
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            echo "Expected a tag ref, got GITHUB_REF_TYPE=${GITHUB_REF_TYPE:-empty}" >&2
-            exit 1
-          fi
-          if [ "${GITHUB_REF_NAME}" != "v${PKG_VERSION}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match package version v${PKG_VERSION}" >&2
-            exit 1
-          fi
-          if npm view "@agentreel/agent@${PKG_VERSION}" version >/dev/null 2>&1; then
-            echo "@agentreel/agent@${PKG_VERSION} is already on npm" >&2
-            exit 1
-          fi
+      # Replaces the old "Check tag matches package version" step: the guard
+      # checks the tag format, tag-at-HEAD, tag == v<version>, channel
+      # agreement, the ancestor-of-main rule, the release files, and that the
+      # version is free on npm (a registry 404 only; a transport error fails
+      # the guard). It writes channel/version/tag to GITHUB_OUTPUT only after
+      # the full guard succeeds.
+      #
+      # On a dispatch run the release tag was established by the prepare job
+      # a few steps ago; GITHUB_REF is pointed at that tag so the guard runs
+      # its full tag-at-HEAD/version/channel/on-main/npm verification against
+      # real git state. On tag pushes GITHUB_REF is already the tag.
+      - name: Check tag, version, channel, main and npm
+        id: guard
+        env:
+          GITHUB_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', needs.prepare.outputs.tag) || github.ref }}
+        run: bash scripts/assert-publish-channel.sh
 
       - name: Install
         run: pnpm install --frozen-lockfile
@@ -197,6 +295,10 @@ jobs:
         env:
           TARBALL: ${{ needs.build.outputs.tarball }}
           SHA: ${{ needs.build.outputs.sha256 }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+          EXPECTED_VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           if [[ ! "${TARBALL}" =~ ^agentreel-agent-[0-9A-Za-z.+-]+\.tgz$ ]]; then
@@ -217,17 +319,84 @@ jobs:
           echo "${SHA}  ${TARBALL}" | sha256sum -c -
           pkg_name="$(tar -xOf "${TARBALL}" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).name")"
           pkg_version="$(tar -xOf "${TARBALL}" package/package.json | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).version")"
-          echo "tarball name=${pkg_name} version=${pkg_version}"
+          echo "tarball name=${pkg_name} version=${pkg_version} channel=${CHANNEL:-empty}"
           if [ "${pkg_name}" != "@agentreel/agent" ]; then
             echo "Tarball package name ${pkg_name} is not @agentreel/agent" >&2
             exit 1
           fi
-          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
-            echo "Expected a tag ref, got GITHUB_REF_TYPE=${GITHUB_REF_TYPE:-empty}" >&2
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            # Dispatch run: the release tag is what the prepare job established
+            # and the build guard verified against git; the tarball must still
+            # match it exactly.
+            if [ "${TAG}" != "v${pkg_version}" ]; then
+              echo "Tarball version ${pkg_version} does not match the release tag ${TAG:-empty}" >&2
+              exit 1
+            fi
+          else
+            if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+              echo "Expected a tag ref, got GITHUB_REF_TYPE=${GITHUB_REF_TYPE:-empty}" >&2
+              exit 1
+            fi
+            if [ "${GITHUB_REF_NAME}" != "v${pkg_version}" ]; then
+              echo "Tarball version ${pkg_version} does not match tag ${GITHUB_REF_NAME}" >&2
+              exit 1
+            fi
+          fi
+          # Recheck the guarded channel against the tarball that is about to
+          # be published, and against the version the guard validated.
+          case "${CHANNEL}" in
+            latest)
+              if [[ "${pkg_version}" == *-* ]]; then
+                echo "Refusing to publish prerelease ${pkg_version} to latest" >&2
+                exit 1
+              fi
+              ;;
+            alpha|beta)
+              if [[ "${pkg_version}" != *"-${CHANNEL}."* ]]; then
+                echo "Refusing to publish ${pkg_version} to ${CHANNEL}" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unexpected channel '${CHANNEL:-empty}'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "${pkg_version}" != "${EXPECTED_VERSION}" ]; then
+            echo "Tarball version ${pkg_version} does not match the guarded version ${EXPECTED_VERSION:-empty}" >&2
             exit 1
           fi
-          if [ "${GITHUB_REF_NAME}" != "v${pkg_version}" ]; then
-            echo "Tarball version ${pkg_version} does not match tag ${GITHUB_REF_NAME}" >&2
-            exit 1
+          npm publish "./${TARBALL}" --tag "${CHANNEL}" --provenance --access public --ignore-scripts
+
+  github-release:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create GitHub release (prerelease for alpha and beta)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.build.outputs.channel }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES=".github/release-notes/v${VERSION}.md"
+          if [ "${CHANNEL}" = "latest" ]; then
+            FLAGS=(--latest)
+          else
+            FLAGS=(--prerelease --latest=false)
           fi
-          npm publish "./${TARBALL}" --provenance --access public --ignore-scripts
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "${TAG}" \
+            --notes-file "${NOTES}" \
+            "${FLAGS[@]}"
