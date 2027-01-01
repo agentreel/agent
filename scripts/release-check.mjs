@@ -14,15 +14,17 @@
 //     the real tag-at-HEAD check runs in CI.
 //
 // CI (called by scripts/assert-publish-channel.sh):
-//   node scripts/release-check.mjs --ci
+//   node scripts/release-check.mjs --ci [--tag v0.3.0-beta.1]
 //     Reads GITHUB_REF, TAGS_AT_HEAD (newline separated), ON_MAIN
 //     ("true" or "false") and optional NPM_TAG from the environment, checks
 //     the tag/version/channel rules, requires the tag to point at HEAD, and
 //     requires the version to be free on npm: a registry 404 means "not
 //     published yet", while any other npm failure (transport error, registry
 //     5xx, missing npm) fails the guard instead of being read as "free".
-//     Only after the full guard succeeds does it write channel, version and
-//     tag to GITHUB_OUTPUT.
+//     An explicit --tag (passed by the wrapper from the RELEASE_TAG env, set
+//     by the dispatch path of the publish workflow) names the tag to check
+//     and wins over GITHUB_REF. Only after the full guard succeeds does it
+//     write channel, version and tag to GITHUB_OUTPUT.
 //
 // REPO_ROOT overrides the repo root (used by tests).
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
@@ -142,8 +144,14 @@ const errors = checkReleaseFiles({
 
 let channelResult = null;
 if (args.ci) {
+  // An explicit --tag wins over GITHUB_REF: hosted runners have been observed
+  // where the runner-injected default GITHUB_REF (refs/heads/<branch> on a
+  // workflow_dispatch) reaches the node process even when a step-level env
+  // override is echoed for the step, so the dispatch path passes the tag the
+  // prepare job cut as --tag instead of relying on the override. Tag pushes
+  // keep using the (correct) default GITHUB_REF.
   channelResult = checkPublishChannel({
-    ref: process.env.GITHUB_REF ?? "",
+    ref: args.tag !== undefined ? `refs/tags/${args.tag}` : (process.env.GITHUB_REF ?? ""),
     version,
     tagsAtHead: (process.env.TAGS_AT_HEAD ?? "").split("\n").map((t) => t.trim()).filter(Boolean),
     onMain: process.env.ON_MAIN === "true",

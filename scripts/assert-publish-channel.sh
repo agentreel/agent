@@ -23,4 +23,11 @@ fi
 TAGS_AT_HEAD="$(git tag --points-at HEAD)"
 export ON_MAIN TAGS_AT_HEAD
 
-node scripts/release-check.mjs --ci
+if [ -n "${RELEASE_TAG:-}" ]; then
+  # Dispatch path: the runner-injected default GITHUB_REF can reach this
+  # process as refs/heads/main even with a step-level override, so the tag
+  # the prepare job cut is passed explicitly instead (see publish.yml).
+  node scripts/release-check.mjs --ci --tag "$RELEASE_TAG"
+else
+  node scripts/release-check.mjs --ci
+fi
