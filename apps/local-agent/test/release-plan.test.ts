@@ -258,6 +258,12 @@ describe("release-prepare.mjs", () => {
       join(root, "apps/local-agent/package.json"),
       `${JSON.stringify({ name: "@agentreel/agent", version: "0.2.10" }, null, 2)}\n`,
     );
+    // provision.sh ships with the release tag; its drift guard in
+    // provision.test.sh pins SCRIPT_VERSION to the package version.
+    writeFileSync(
+      join(root, "scripts/provision.sh"),
+      ['#!/usr/bin/env bash', 'SCRIPT_VERSION="0.2.10"', 'printf "%s\\n" "$SCRIPT_VERSION"', ""].join("\n"),
+    );
     writeFileSync(join(root, "CHANGELOG.md"), CHANGELOG_WITH_CONTENT);
     mkdirSync(join(root, ".github/release-notes"), { recursive: true });
     writeFileSync(join(root, ".github/release-notes/v0.2.10.md"), "## What's new in 0.2.10\n\n- x\n");
@@ -327,6 +333,9 @@ describe("release-prepare.mjs", () => {
 
     const notes = readFileSync(join(root, ".github/release-notes/v0.3.0-beta.1.md"), "utf8");
     expect(notes).toBe(`## What's new in 0.3.0-beta.1\n\n### Added\n\n- Release channels machinery.\n\n### Fixed\n\n- A fix.\n`);
+    // provision.sh's SCRIPT_VERSION tracks the package version (drift guard).
+    const provision = readFileSync(join(root, "scripts/provision.sh"), "utf8");
+    expect(provision).toContain('SCRIPT_VERSION="0.3.0-beta.1"');
 
     const outputs = readFileSync(join(root, "gh-output.txt"), "utf8");
     expect(outputs).toContain("channel=beta\n");
@@ -351,6 +360,10 @@ describe("release-prepare.mjs", () => {
       `${JSON.stringify({ name: "@agentreel/agent", version: "0.3.0-beta.1" }, null, 2)}\n`,
     );
     writeFileSync(
+      join(root, "scripts/provision.sh"),
+      '#!/usr/bin/env bash\nSCRIPT_VERSION="0.3.0-beta.1"\n',
+    );
+    writeFileSync(
       join(root, "CHANGELOG.md"),
       CHANGELOG_WITH_CONTENT.replace(
         "[Unreleased]: https://github.com/agentreel/agent/compare/v0.2.10...HEAD",
@@ -366,6 +379,7 @@ describe("release-prepare.mjs", () => {
     expect(r.status, r.stderr).toBe(0);
     const pkg = JSON.parse(readFileSync(join(root, "apps/local-agent/package.json"), "utf8"));
     expect(pkg.version).toBe("0.3.0");
+    expect(readFileSync(join(root, "scripts/provision.sh"), "utf8")).toContain('SCRIPT_VERSION="0.3.0"');
     expect(readFileSync(join(root, "gh-output.txt"), "utf8")).toContain("tag=v0.3.0\n");
   });
 
@@ -384,6 +398,16 @@ describe("release-prepare.mjs", () => {
     expect(readGitLog()).not.toContain("git commit");
   });
 
+  it("fails closed when provision.sh SCRIPT_VERSION has drifted from the package version", () => {
+    const bin = fixture();
+    writeFileSync(join(root, "scripts/provision.sh"), '#!/usr/bin/env bash\nSCRIPT_VERSION="0.2.9"\n');
+    const pkgBefore = readFileSync(join(root, "apps/local-agent/package.json"), "utf8");
+    const r = run(bin, { RELEASE_CHANNEL: "beta", RELEASE_BUMP: "minor" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("SCRIPT_VERSION");
+    expect(readFileSync(join(root, "apps/local-agent/package.json"), "utf8")).toBe(pkgBefore);
+    expect(readGitLog()).not.toContain("git commit");
+  });
   it("refuses to run from any ref other than main, before touching anything", () => {
     const bin = fixture();
     const before = readFileSync(join(root, "apps/local-agent/package.json"), "utf8");

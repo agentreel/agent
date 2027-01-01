@@ -180,13 +180,16 @@ jobs:
       # the full guard succeeds.
       #
       # On a dispatch run the release tag was established by the prepare job
-      # a few steps ago; GITHUB_REF is pointed at that tag so the guard runs
-      # its full tag-at-HEAD/version/channel/on-main/npm verification against
-      # real git state. On tag pushes GITHUB_REF is already the tag.
+      # a few steps ago. A step-level GITHUB_REF override was observed not to
+      # reach the guard's node process on hosted runners (the process still
+      # saw the runner default refs/heads/main), so the tag is passed through
+      # RELEASE_TAG, which the guard wrapper forwards as --tag. On tag pushes
+      # RELEASE_TAG stays empty and the guard uses the runner default
+      # GITHUB_REF, which is already refs/tags/<tag>.
       - name: Check tag, version, channel, main and npm
         id: guard
         env:
-          GITHUB_REF: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', needs.prepare.outputs.tag) || github.ref }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && needs.prepare.outputs.tag || '' }}
         run: bash scripts/assert-publish-channel.sh
 
       - name: Install

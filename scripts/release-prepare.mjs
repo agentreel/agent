@@ -21,8 +21,10 @@
 //      the existing git tags;
 //   2. validate the CHANGELOG move, the release notes path and the version
 //      field, then apply them — the version bump, the CHANGELOG Unreleased
-//      move with its compare links, and .github/release-notes/v<version>.md
-//      from the moved section. Nothing is written until every check passes;
+//      move with its compare links, the SCRIPT_VERSION in scripts/provision.sh
+//      (its drift guard in provision.test.sh pins it to the package version),
+//      and .github/release-notes/v<version>.md from the moved section.
+//      Nothing is written until every check passes;
 //   3. run scripts/release-check.mjs (local mode) against the result;
 //   4. commit on main, push HEAD to main (non-fast-forward rejected), create
 //      the annotated tag and push it. A non-fast-forward push (main moved)
@@ -134,9 +136,23 @@ const occurrences = pkgRaw.split(needle).length - 1;
 if (occurrences !== 1) {
   fail(`expected exactly one ${needle} in apps/local-agent/package.json, found ${occurrences}`);
 }
+// provision.sh's SCRIPT_VERSION must track the release version too: the
+// drift guard in provision.test.sh fails CI on any divergence, and the
+// script ships with each release tag.
+const provisionPath = join(repoRoot, "scripts/provision.sh");
+const provisionRaw = readText(provisionPath, "scripts/provision.sh");
+const scriptNeedle = `SCRIPT_VERSION="${pkg.version}"`;
+const scriptOccurrences = provisionRaw.split(scriptNeedle).length - 1;
+if (scriptOccurrences !== 1) {
+  fail(`expected exactly one ${scriptNeedle} in scripts/provision.sh, found ${scriptOccurrences}`);
+}
 
 // 3. Apply the release files.
 writeFileSync(pkgPath, pkgRaw.replace(needle, `"version": "${plan.version}"`));
+writeFileSync(
+  provisionPath,
+  provisionRaw.replace(scriptNeedle, `SCRIPT_VERSION="${plan.version}"`),
+);
 writeFileSync(changelogPath, changelogResult.changelog);
 writeFileSync(notesPath, renderReleaseNotes({ version: plan.version, section: changelogResult.section }));
 
