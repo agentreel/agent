@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PATTERNS } from "../src/redact/patterns.js";
 import { scrubAny, scrubString } from "../src/redact/scrubber.js";
 
 // Build fake secrets at runtime so this file never contains a string that
@@ -151,6 +152,42 @@ describe("sensitive key-name scrubbing (any case, stringified JSON)", () => {
     expect(json).toBe(`{"api_key": "[REDACTED:by-key-name]", "access_token": "[REDACTED:by-key-name]"}`);
     expect(scrubString(json)).toBe(json);
   });
+
+  it("stays linear on pathological long inputs (no quadratic backtracking)", () => {
+    // Security-audit follow-up (P2-1): the uncapped key charsets of the two
+    // sensitive-key patterns backtracked quadratically on long word-character
+    // runs (a 100 KB alnum blob took ~9 s) and would block the synchronous
+    // hook path. The 64-char key cap plus the lookbehind boundary on
+    // sensitive-json-pair keep scrubbing linear. The two patterns are
+    // isolated here so a future slow pattern elsewhere in the list cannot
+    // mask (or fail) this regression gate; the pre-existing email pattern is
+    // tracked separately and is quadratic on dotted/dashed runs.
+    const sensitiveKeyPatterns = PATTERNS.filter(
+      (p) =>
+        p.name === "sensitive-name-assignment" || p.name === "sensitive-json-pair",
+    );
+    expect(sensitiveKeyPatterns).toHaveLength(2);
+    const runs = [
+      "a".repeat(200_000),
+      "a.b.".repeat(50_000),
+      "a-b-".repeat(20_000),
+      `api_key="${"b".repeat(200_000)}`,
+      `"api_key": "${"c".repeat(200_000)}`,
+    ];
+    for (const input of runs) {
+      for (const rule of sensitiveKeyPatterns) {
+        const out = input.replace(rule.re, rule.replacement);
+        expect(typeof out).toBe("string");
+      }
+    }
+    // End-to-end guard on shapes that stay fast across the whole pattern
+    // list (the full list includes the pre-existing quadratic email pattern
+    // on dotted runs, so those shapes are covered by the isolated runs above).
+    expect(scrubString("a".repeat(200_000))).toBe("a".repeat(200_000));
+    const realistic =
+      "lorem ipsum dolor sit amet api_key=abc123456789012345 ".repeat(20_000);
+    expect(scrubString(realistic)).toContain("[REDACTED:by-key-name]");
+  }, 30_000);
 });
 
 describe("scrubAny", () => {

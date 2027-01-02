@@ -225,11 +225,13 @@ export const PATTERNS: RedactionRule[] = [
   // already redacted stable (idempotency); Bearer/Basic/Token/Bot mirror
   // auth-header's guard set so the "Authorization: Bearer [REDACTED:...]"
   // output of auth-scheme is not rewritten into a by-key-name marker.
+  // The key-length cap (1 + {0,63}) is insurance here: the leading \b already
+  // confines this pattern's backtracking to word boundaries.
   {
     name: "sensitive-name-assignment",
-    re: /\b([A-Za-z][A-Za-z0-9_.\-]*)(\s*[=:]\s*)(?!\[REDACTED|Bearer\b|Basic\b|Token\b|Bot\b|string\b|number\b|boolean\b|any\b|unknown\b|null\b|undefined\b)([^\s"'&;,\n]{4,})/g,
+    re: /\b([A-Za-z][A-Za-z0-9_.\-]{0,63})(\s*[=:]\s*)(?!\[REDACTED|Bearer\b|Basic\b|Token\b|Bot\b|string\b|number\b|boolean\b|any\b|unknown\b|null\b|undefined\b)([^\s"'&;,\n]{4,})/g,
     replacement: (m: string) => {
-      const inner = /^([A-Za-z][A-Za-z0-9_.\-]*)(\s*[=:]\s*)/.exec(m);
+      const inner = /^([A-Za-z][A-Za-z0-9_.\-]{0,63})(\s*[=:]\s*)/.exec(m);
       if (!inner) return m;
       const [, key, sep] = inner;
       if (key && SENSITIVE_KEY_RE.test(key)) return `${key}${sep ?? ""}[REDACTED:by-key-name]`;
@@ -245,11 +247,20 @@ export const PATTERNS: RedactionRule[] = [
   // and URLs such as https://example.com:8080/path never match because no
   // quote follows the colon. The (?!\[REDACTED) guard keeps values already
   // redacted by password-quoted, auth-header, agentreel-key etc. stable.
+  // ReDoS guards (security audit): the key charset is capped at 64 chars AND
+  // the match may not sit inside a word/dot/dash run (negative lookbehind).
+  // Without them the greedy key charset backtracks quadratically on long
+  // word-character runs — a 100 KB alnum blob took ~9 s uncapped and still
+  // multiple seconds with the cap alone — blocking the synchronous hook path.
+  // The lookbehind leaves one start position per run, so scrubbing is linear.
+  // Real key names never approach 64 chars and always follow {, comma,
+  // whitespace, = or a quote, so both guards cost nothing for the forms this
+  // pattern exists to catch.
   {
     name: "sensitive-json-pair",
-    re: /(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]*)\1(\s*[=:]\s*)(["'])(?!\[REDACTED)([^"'\n]{4,})\4/g,
+    re: /(?<![A-Za-z0-9_.\-])(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]{0,63})\1(\s*[=:]\s*)(["'])(?!\[REDACTED)([^"'\n]{4,})\4/g,
     replacement: (m: string) => {
-      const inner = /^(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]*)\1(\s*[=:]\s*)(["'])/.exec(m);
+      const inner = /^(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]{0,63})\1(\s*[=:]\s*)(["'])/.exec(m);
       if (!inner) return m;
       const [, q1, key, sep, q2] = inner;
       if (key && SENSITIVE_KEY_RE.test(key)) {
