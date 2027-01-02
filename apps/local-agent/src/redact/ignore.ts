@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import ignore, { type Ignore } from "ignore";
 
@@ -51,9 +51,28 @@ export function isIgnored(workspace: string | null | undefined, filePath: string
   if (!workspace) return false;
   const matcher = getCached(workspace);
   if (!matcher) return false;
+  // Match the UNION of the lexical relative path and the realpath-resolved
+  // relative path: <ws>/link/notes.txt with link -> <ws>/private never
+  // matches a `private/` rule lexically, but it must be ignored just like
+  // the resolved path. guard/secret-paths.ts already resolves symlinks the
+  // same way, so the ignore matcher no longer trails it. The lexical
+  // candidate stays in the union (not replaced) so a rule naming a symlink
+  // ITSELF still matches. Any resolution error (dangling symlink, missing
+  // file, permissions) falls back to lexical-only, the previous behavior.
+  const candidates: string[] = [];
   const rel = relative(workspace, filePath);
   // ignore can't reason about paths that escape the workspace.
-  if (!rel || rel.startsWith("..") || rel.startsWith(sep)) return false;
-  // gitignore syntax expects forward slashes.
-  return matcher.ignores(rel.split(sep).join("/"));
+  if (rel && !rel.startsWith("..") && !rel.startsWith(sep)) {
+    // gitignore syntax expects forward slashes.
+    candidates.push(rel.split(sep).join("/"));
+  }
+  try {
+    const resolved = relative(realpathSync(workspace), realpathSync(filePath));
+    if (resolved && !resolved.startsWith("..") && !resolved.startsWith(sep)) {
+      candidates.push(resolved.split(sep).join("/"));
+    }
+  } catch {
+    // Unresolvable path: lexical-only matching, as before.
+  }
+  return candidates.some((candidate) => matcher.ignores(candidate));
 }
