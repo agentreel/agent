@@ -104,6 +104,55 @@ describe("password assignments", () => {
   });
 });
 
+describe("sensitive key-name scrubbing (any case, stringified JSON)", () => {
+  // Fake secret values are built at runtime so this file never contains a
+  // string that looks like a real credential to secret scanners.
+  const fake = (tag: string) => `DUMMY${tag}123456`;
+
+  it("redacts lowercase and export dotenv-style assignments", () => {
+    expect(scrubString(`api_key=${fake("ATTACK")}`)).toBe("api_key=[REDACTED:by-key-name]");
+    expect(scrubString(`export api_key=${fake("EXPORT")}`)).toBe("export api_key=[REDACTED:by-key-name]");
+    expect(scrubString(`access_token=${fake("AT")}`)).toBe("access_token=[REDACTED:by-key-name]");
+  });
+
+  it("redacts stringified JSON pairs with quoted values", () => {
+    expect(scrubString(`{"api_key": "${fake("JSON")}"}`)).toBe(`{"api_key": "[REDACTED:by-key-name]"}`);
+    expect(scrubString(`'access_token': '${fake("JSONTOK")}'`)).toBe(`'access_token': '[REDACTED:by-key-name]'`);
+    // Compact JSON.stringify form and the shell `key="quoted value"` style
+    // (spaces inside the quoted value are part of the secret).
+    expect(scrubString(`{"api_key":"${fake("COMPACT")}"}`)).toBe(`{"api_key":"[REDACTED:by-key-name]"}`);
+    expect(scrubString(`api_key="${fake("SHELL")}"`)).toBe(`api_key="[REDACTED:by-key-name]"`);
+    expect(scrubString(`api_key="${fake("SHELLSP")} trailing words"`)).toBe(`api_key="[REDACTED:by-key-name]"`);
+  });
+
+  it("redacts a mid-line query-string value but keeps the rest", () => {
+    expect(scrubString("login?api_key=abc12345&x=1")).toBe("login?api_key=[REDACTED:by-key-name]&x=1");
+  });
+
+  it("leaves non-sensitive keys, type annotations and URLs alone", () => {
+    expect(scrubString("monkey=value123")).toBe("monkey=value123");
+    expect(scrubString("key=abc")).toBe("key=abc");
+    expect(scrubString("note=hello")).toBe("note=hello");
+    expect(scrubString(`{"note": "hello world"}`)).toBe(`{"note": "hello world"}`);
+    expect(scrubString("  api_key: string;")).toBe("  api_key: string;");
+    expect(scrubString("see https://example.com:8080/path")).toBe("see https://example.com:8080/path");
+  });
+
+  it("keeps the dotenv-secret marker for uppercase keys and is idempotent", () => {
+    const upper = scrubString("API_KEY=hunter22value");
+    expect(upper).toBe("API_KEY=[REDACTED:dotenv-secret]");
+    expect(scrubString(upper)).toBe(upper);
+
+    const lower = scrubString(`api_key=${fake("IDEM")}`);
+    expect(lower).toBe("api_key=[REDACTED:by-key-name]");
+    expect(scrubString(lower)).toBe(lower);
+
+    const json = scrubString(`{"api_key": "${fake("IDEMJSON")}", "access_token": "${fake("IDEMTOK")}"}`);
+    expect(json).toBe(`{"api_key": "[REDACTED:by-key-name]", "access_token": "[REDACTED:by-key-name]"}`);
+    expect(scrubString(json)).toBe(json);
+  });
+});
+
 describe("scrubAny", () => {
   it("redacts by key name and walks nested values", () => {
     const out = scrubAny({
