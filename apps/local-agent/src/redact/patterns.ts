@@ -213,6 +213,63 @@ export const PATTERNS: RedactionRule[] = [
     },
   },
 
+  // Assignments whose KEY NAME is sensitive, in any case: `api_key=VALUE`,
+  // `export api_key=VALUE`, inline and query-string forms. dotenv-secret
+  // above only matches UPPERCASE keys, so lowercase `api_key=...` used to
+  // slip through. The key name is tested against SENSITIVE_KEY_RE and the
+  // match is returned unchanged for non-sensitive keys, so ordinary
+  // `monkey=value123` assignments survive. The TS-type lookahead keeps
+  // `api_key: string;` declarations intact; the value charset stops at &, ;,
+  // comma, quote or whitespace so `login?api_key=abc&x=1` redacts only the
+  // secret. The (?!\[REDACTED ...) guard keeps values earlier patterns
+  // already redacted stable (idempotency); Bearer/Basic/Token/Bot mirror
+  // auth-header's guard set so the "Authorization: Bearer [REDACTED:...]"
+  // output of auth-scheme is not rewritten into a by-key-name marker.
+  // The key-length cap (1 + {0,63}) is insurance here: the leading \b already
+  // confines this pattern's backtracking to word boundaries.
+  {
+    name: "sensitive-name-assignment",
+    re: /\b([A-Za-z][A-Za-z0-9_.\-]{0,63})(\s*[=:]\s*)(?!\[REDACTED|Bearer\b|Basic\b|Token\b|Bot\b|string\b|number\b|boolean\b|any\b|unknown\b|null\b|undefined\b)([^\s"'&;,\n]{4,})/g,
+    replacement: (m: string) => {
+      const inner = /^([A-Za-z][A-Za-z0-9_.\-]{0,63})(\s*[=:]\s*)/.exec(m);
+      if (!inner) return m;
+      const [, key, sep] = inner;
+      if (key && SENSITIVE_KEY_RE.test(key)) return `${key}${sep ?? ""}[REDACTED:by-key-name]`;
+      return m;
+    },
+  },
+
+  // Quoted pairs with quoted values: `"api_key": "VALUE"`, JSON, YAML and
+  // shell `api_key="my secret"` style (the key's quotes, when present, are
+  // tied by a backreference). Stringified JSON inside plain strings never
+  // reaches the parsed-object walker in scrubAny, so this catches it here.
+  // Non-sensitive keys like `"note": "hello world"` are returned unchanged,
+  // and URLs such as https://example.com:8080/path never match because no
+  // quote follows the colon. The (?!\[REDACTED) guard keeps values already
+  // redacted by password-quoted, auth-header, agentreel-key etc. stable.
+  // ReDoS guards (security audit): the key charset is capped at 64 chars AND
+  // the match may not sit inside a word/dot/dash run (negative lookbehind).
+  // Without them the greedy key charset backtracks quadratically on long
+  // word-character runs — a 100 KB alnum blob took ~9 s uncapped and still
+  // multiple seconds with the cap alone — blocking the synchronous hook path.
+  // The lookbehind leaves one start position per run, so scrubbing is linear.
+  // Real key names never approach 64 chars and always follow {, comma,
+  // whitespace, = or a quote, so both guards cost nothing for the forms this
+  // pattern exists to catch.
+  {
+    name: "sensitive-json-pair",
+    re: /(?<![A-Za-z0-9_.\-])(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]{0,63})\1(\s*[=:]\s*)(["'])(?!\[REDACTED)([^"'\n]{4,})\4/g,
+    replacement: (m: string) => {
+      const inner = /^(\s*["']?)([A-Za-z][A-Za-z0-9_.\-]{0,63})\1(\s*[=:]\s*)(["'])/.exec(m);
+      if (!inner) return m;
+      const [, q1, key, sep, q2] = inner;
+      if (key && SENSITIVE_KEY_RE.test(key)) {
+        return `${q1 ?? ""}${key}${q1 ?? ""}${sep ?? ""}${q2 ?? ""}[REDACTED:by-key-name]${q2 ?? ""}`;
+      }
+      return m;
+    },
+  },
+
   // Email addresses
   {
     name: "email",

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PATTERNS } from "../src/redact/patterns.js";
 import { scrubAny, scrubString } from "../src/redact/scrubber.js";
 
 // Build fake secrets at runtime so this file never contains a string that
@@ -102,6 +103,91 @@ describe("password assignments", () => {
   it("uppercase dotenv lines", () => {
     expect(scrubString("DB_PASSWORD=hunter22")).toBe("DB_PASSWORD=[REDACTED:dotenv-secret]");
   });
+});
+
+describe("sensitive key-name scrubbing (any case, stringified JSON)", () => {
+  // Fake secret values are built at runtime so this file never contains a
+  // string that looks like a real credential to secret scanners.
+  const fake = (tag: string) => `DUMMY${tag}123456`;
+
+  it("redacts lowercase and export dotenv-style assignments", () => {
+    expect(scrubString(`api_key=${fake("ATTACK")}`)).toBe("api_key=[REDACTED:by-key-name]");
+    expect(scrubString(`export api_key=${fake("EXPORT")}`)).toBe("export api_key=[REDACTED:by-key-name]");
+    expect(scrubString(`access_token=${fake("AT")}`)).toBe("access_token=[REDACTED:by-key-name]");
+  });
+
+  it("redacts stringified JSON pairs with quoted values", () => {
+    expect(scrubString(`{"api_key": "${fake("JSON")}"}`)).toBe(`{"api_key": "[REDACTED:by-key-name]"}`);
+    expect(scrubString(`'access_token': '${fake("JSONTOK")}'`)).toBe(`'access_token': '[REDACTED:by-key-name]'`);
+    // Compact JSON.stringify form and the shell `key="quoted value"` style
+    // (spaces inside the quoted value are part of the secret).
+    expect(scrubString(`{"api_key":"${fake("COMPACT")}"}`)).toBe(`{"api_key":"[REDACTED:by-key-name]"}`);
+    expect(scrubString(`api_key="${fake("SHELL")}"`)).toBe(`api_key="[REDACTED:by-key-name]"`);
+    expect(scrubString(`api_key="${fake("SHELLSP")} trailing words"`)).toBe(`api_key="[REDACTED:by-key-name]"`);
+  });
+
+  it("redacts a mid-line query-string value but keeps the rest", () => {
+    expect(scrubString("login?api_key=abc12345&x=1")).toBe("login?api_key=[REDACTED:by-key-name]&x=1");
+  });
+
+  it("leaves non-sensitive keys, type annotations and URLs alone", () => {
+    expect(scrubString("monkey=value123")).toBe("monkey=value123");
+    expect(scrubString("key=abc")).toBe("key=abc");
+    expect(scrubString("note=hello")).toBe("note=hello");
+    expect(scrubString(`{"note": "hello world"}`)).toBe(`{"note": "hello world"}`);
+    expect(scrubString("  api_key: string;")).toBe("  api_key: string;");
+    expect(scrubString("see https://example.com:8080/path")).toBe("see https://example.com:8080/path");
+  });
+
+  it("keeps the dotenv-secret marker for uppercase keys and is idempotent", () => {
+    const upper = scrubString("API_KEY=hunter22value");
+    expect(upper).toBe("API_KEY=[REDACTED:dotenv-secret]");
+    expect(scrubString(upper)).toBe(upper);
+
+    const lower = scrubString(`api_key=${fake("IDEM")}`);
+    expect(lower).toBe("api_key=[REDACTED:by-key-name]");
+    expect(scrubString(lower)).toBe(lower);
+
+    const json = scrubString(`{"api_key": "${fake("IDEMJSON")}", "access_token": "${fake("IDEMTOK")}"}`);
+    expect(json).toBe(`{"api_key": "[REDACTED:by-key-name]", "access_token": "[REDACTED:by-key-name]"}`);
+    expect(scrubString(json)).toBe(json);
+  });
+
+  it("stays linear on pathological long inputs (no quadratic backtracking)", () => {
+    // Security-audit follow-up (P2-1): the uncapped key charsets of the two
+    // sensitive-key patterns backtracked quadratically on long word-character
+    // runs (a 100 KB alnum blob took ~9 s) and would block the synchronous
+    // hook path. The 64-char key cap plus the lookbehind boundary on
+    // sensitive-json-pair keep scrubbing linear. The two patterns are
+    // isolated here so a future slow pattern elsewhere in the list cannot
+    // mask (or fail) this regression gate; the pre-existing email pattern is
+    // tracked separately and is quadratic on dotted/dashed runs.
+    const sensitiveKeyPatterns = PATTERNS.filter(
+      (p) =>
+        p.name === "sensitive-name-assignment" || p.name === "sensitive-json-pair",
+    );
+    expect(sensitiveKeyPatterns).toHaveLength(2);
+    const runs = [
+      "a".repeat(200_000),
+      "a.b.".repeat(50_000),
+      "a-b-".repeat(20_000),
+      `api_key="${"b".repeat(200_000)}`,
+      `"api_key": "${"c".repeat(200_000)}`,
+    ];
+    for (const input of runs) {
+      for (const rule of sensitiveKeyPatterns) {
+        const out = input.replace(rule.re, rule.replacement);
+        expect(typeof out).toBe("string");
+      }
+    }
+    // End-to-end guard on shapes that stay fast across the whole pattern
+    // list (the full list includes the pre-existing quadratic email pattern
+    // on dotted runs, so those shapes are covered by the isolated runs above).
+    expect(scrubString("a".repeat(200_000))).toBe("a".repeat(200_000));
+    const realistic =
+      "lorem ipsum dolor sit amet api_key=abc123456789012345 ".repeat(20_000);
+    expect(scrubString(realistic)).toContain("[REDACTED:by-key-name]");
+  }, 30_000);
 });
 
 describe("scrubAny", () => {
